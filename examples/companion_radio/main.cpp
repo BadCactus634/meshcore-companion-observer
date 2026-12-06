@@ -234,6 +234,7 @@ void setup() {
   // Observer build: ObserverBridge owns WiFi association; here we only open the
   // companion TCP listener (port 5000).
   wifi_enabled = true;
+  WiFi.mode(WIFI_STA);   // start the lwIP/tcpip stack before opening the listener
   wifi_interface.begin(TCP_PORT);
   interface_manager.addInterface(InterfaceType::WiFi, &wifi_interface);
   if (false) {

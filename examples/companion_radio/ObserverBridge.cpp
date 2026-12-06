@@ -49,7 +49,7 @@ static const char* s_build_date   = "";
  */
 class CompanionCLICallbacks : public CommonCLICallbacks {
 public:
-  void savePrefs() override { /* companion prefs are owned by MyMesh/DataStore */ }
+  void savePrefs() override { if (s_cli) s_cli->savePrefs(&SPIFFS); }  // persists /mqtt_prefs (observer settings); companion prefs stay with MyMesh
 
   const char* getFirmwareVer() override { return s_firmware_ver; }
   const char* getBuildDate() override { return s_build_date; }
@@ -135,7 +135,7 @@ void ObserverBridge::begin(mesh::MainBoard* board, mesh::Dispatcher* dispatcher,
   s_rtc        = rtc;
   s_self_id    = self_id;
 
-  memset(&s_prefs, 0, sizeof(s_prefs));
+  // s_prefs is polymorphic (vtable + sub-objects): never memset it; the constructor and static init already zero it
   s_prefs.disable_fwd = 1;  // a companion never repeats
   setRadioInfo(radio_info);
   setNodeName(node_name);
