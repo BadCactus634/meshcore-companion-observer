@@ -1,5 +1,7 @@
 #include "MyMesh.h"
 
+#include "ObserverBridge.h"
+
 #include <Arduino.h> // needed for PlatformIO
 #ifdef ENABLE_WIFI_INTERFACE
 #include <WiFi.h>
@@ -300,6 +302,20 @@ void MyMesh::logRxRaw(float snr, float rssi, const uint8_t raw[], int len) {
 
     _serial->writeFrame(out_frame, i);
   }
+
+  // Stage the wire bytes for the MQTT observer uplink. Must stay immediately
+  // before the matching logRx() — the bridge holds one staged frame at a time.
+  ObserverBridge::onRxRaw(snr, rssi, raw, len);
+}
+
+void MyMesh::logRx(mesh::Packet* pkt, int len, float score) {
+  ObserverBridge::onRx(pkt);
+}
+
+void MyMesh::logTx(mesh::Packet* pkt, int len) {
+  // Uplink our own transmissions so this node is visible in the analyzer.
+  // The bridge applies the mqtt.tx mode (on / advert / off) itself.
+  ObserverBridge::onTx(pkt);
 }
 
 bool MyMesh::isAutoAddEnabled() const {
@@ -2415,6 +2431,13 @@ void MyMesh::checkCLIRescueCmd() {
     cli_command[len - 1] = 0;  // replace newline with C string null terminator
 
     reply_buf[0] = 0;
+#ifdef WITH_MQTT_BRIDGE
+    // Observer builds: wifi.*, mqtt*.* and timezone.* live in the shared observer CLI.
+    if ((memcmp(cli_command, "set ", 4) == 0 || memcmp(cli_command, "get ", 4) == 0) &&
+        ObserverBridge::handleCliLine(0, cli_command, reply_buf)) {
+      Serial.print("  "); Serial.print(reply_buf); Serial.println();
+    } else
+#endif
     if (handleCommand(cli_command, 0, reply_buf)) {
       // command was handled, print reply output
       Serial.print("  "); Serial.print(reply_buf); Serial.println();
@@ -2598,7 +2621,8 @@ void MyMesh::loop() {
     checkCLIRescueCmd();
   } else {
     checkSerialInterface();
-#if defined(ENABLE_WIFI_INTERFACE) && defined(RP2040_PLATFORM) && !defined(ENABLE_USB_INTERFACE)
+#if defined(WITH_MQTT_BRIDGE) || (defined(ENABLE_WIFI_INTERFACE) && defined(RP2040_PLATFORM) && !defined(ENABLE_USB_INTERFACE))
+    // WiFi observer build (companion on TCP:5000, USB console free) and headless RP2040 WiFi builds
     // RP2040 WiFi builds are headless and have no way into the rescue CLI (that needs a
     // display + long-press), so serve config commands on the otherwise unused USB serial
     checkCLIRescueCmd();

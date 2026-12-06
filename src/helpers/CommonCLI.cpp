@@ -2,12 +2,51 @@
 #include "CommonCLI.h"
 #include "TxtDataHelpers.h"
 #include "AdvertDataHelpers.h"
-#include "TxtDataHelpers.h"
+#include "AlertReporter.h"  // for alertReporterBannedChannelMatch()
 #include <RTClib.h>
+#include <Utils.h>
+
+#if defined(NRF52_PLATFORM)
+#include <nrf.h>
+#include <nrf_soc.h>
+
+#ifndef DFU_MAGIC_UF2_RESET
+#define DFU_MAGIC_UF2_RESET 0x57
+#endif
+
+static void resetToUf2Bootloader() {
+  uint8_t sd_enabled = 0;
+  sd_softdevice_is_enabled(&sd_enabled);
+
+  if (sd_enabled) {
+    sd_power_gpregret_clr(0, 0xFF);
+    sd_power_gpregret_set(0, DFU_MAGIC_UF2_RESET);
+  } else {
+    NRF_POWER->GPREGRET = DFU_MAGIC_UF2_RESET;
+  }
+
+  NVIC_SystemReset();
+}
+#endif
+
+#define STR_HELPER(x) #x
+#define STR(x) STR_HELPER(x)
 
 #ifndef BRIDGE_MAX_BAUD
 #define BRIDGE_MAX_BAUD 115200
 #endif
+#ifdef ESP_PLATFORM
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <esp_wifi.h>
+#include <esp_heap_caps.h>
+#endif
+#ifdef WITH_MQTT_BRIDGE
+#include "bridges/MQTTBridge.h"
+#include "MQTTDefaults.h"
+#endif
+
+#define RECENT_REPEATER_PREFIX_MAX_BYTES  3
 
 // Believe it or not, this std C function is busted on some platforms!
 static uint32_t _atoi(const char* sp) {
@@ -19,15 +58,591 @@ static uint32_t _atoi(const char* sp) {
   return n;
 }
 
+static bool parseRecentRepeaterGet(const char* config, int& page) {
+  if (strncmp(config, "recent.repeater", 15) != 0) {
+    return false;
+  }
+
+  const char* cursor = &config[15];
+  if (*cursor == 's') {
+    cursor++;
+  }
+  if (*cursor != 0 && *cursor != ' ') {
+    return false;
+  }
+
+  while (*cursor == ' ') cursor++;
+  if (strncmp(cursor, "page", 4) == 0 && (cursor[4] == 0 || cursor[4] == ' ')) {
+    cursor += 4;
+    while (*cursor == ' ') cursor++;
+  }
+
+  page = 1;
+  if (*cursor) page = _atoi(cursor);
+  if (page < 1) page = 1;
+  return true;
+}
+
 static bool isValidName(const char *n) {
   while (*n) {
-    if (*n == '[' || *n == ']' || *n == '\\' || *n == ':' || *n == ',' || *n == '?' || *n == '*') return false;
+    if (*n == '[' || *n == ']' || *n == '/' || *n == '\\' || *n == ':' || *n == ',' || *n == '?' || *n == '*') return false;
     n++;
   }
   return true;
 }
 
+// Old fork firmware persisted the (since removed) NodePrefs MQTT fields to /com_prefs
+// as a zero-filled gap between owner_info (which ends at offset 290) and a trailing
+// observer block (rx_boosted_gain, flood_max_*, snmp/watchdog/alert settings).
+// The gap size depended on MAX_MQTT_SLOTS at the time: 306 bytes of non-slot fields
+// plus 186 bytes per slot (preset 24 + host 64 + port 2 + username 32 + password 64).
+// loadPrefsInt() uses the file size to tell the eras apart and recover the tail.
+static const size_t LEGACY_MQTT_GAP_6SLOT = 306 + 6 * 186;  // 1422
+static const size_t LEGACY_MQTT_GAP_3SLOT = 306 + 3 * 186;  // 864
+static const size_t LEGACY_OBS_TAIL_MAX = 124;  // rx_boosted(1) + flood(2) + snmp(25) + watchdog(1) + alert block(95)
+
+static bool looksNumeric(const char* s) {
+  if (s == NULL) return false;
+  while (*s == ' ') s++;
+  if (*s == '-' || *s == '+') s++;
+  bool saw_digit = false;
+  bool saw_dot = false;
+  while (*s) {
+    if (*s >= '0' && *s <= '9') {
+      saw_digit = true;
+    } else if (*s == '.' && !saw_dot) {
+      saw_dot = true;
+    } else if (*s == ' ') {
+      while (*s == ' ') s++;
+      return saw_digit && *s == 0;
+    } else {
+      break;
+    }
+    s++;
+  }
+  return saw_digit && *s == 0;
+}
+
+static bool looksUnsignedInteger(const char* s) {
+  if (s == NULL) return false;
+  while (*s == ' ') s++;
+  bool saw_digit = false;
+  while (*s) {
+    if (*s >= '0' && *s <= '9') {
+      saw_digit = true;
+    } else if (*s == ' ') {
+      while (*s == ' ') s++;
+      return saw_digit && *s == 0;
+    } else {
+      return false;
+    }
+    s++;
+  }
+  return saw_digit;
+}
+
+static bool parseUint8Strict(const char* value, uint8_t min_value, uint8_t max_value, uint8_t& result) {
+  if (value == NULL || *value == 0) {
+    return false;
+  }
+
+  uint16_t parsed = 0;
+  const char* sp = value;
+  while (*sp) {
+    if (*sp < '0' || *sp > '9') {
+      return false;
+    }
+    parsed = (uint16_t)((parsed * 10) + (*sp - '0'));
+    if (parsed > max_value) {
+      return false;
+    }
+    sp++;
+  }
+  if (parsed < min_value) {
+    return false;
+  }
+  result = (uint8_t)parsed;
+  return true;
+}
+
+static bool bwMatches(float bw, float allowed) {
+  float diff = bw - allowed;
+  if (diff < 0.0f) diff = -diff;
+  return diff <= 0.001f;
+}
+
+static bool isValidLoRaBandwidth(float bw) {
+#if defined(USE_LR1110)
+  return bwMatches(bw, 62.5f)
+      || bwMatches(bw, 125.0f)
+      || bwMatches(bw, 250.0f)
+      || bwMatches(bw, 500.0f);
+#elif defined(USE_LLCC68) || defined(USE_SX1272)
+  return bwMatches(bw, 125.0f)
+      || bwMatches(bw, 250.0f)
+      || bwMatches(bw, 500.0f);
+#else
+  return bwMatches(bw, 7.8f)
+      || bwMatches(bw, 10.4f)
+      || bwMatches(bw, 15.6f)
+      || bwMatches(bw, 20.8f)
+      || bwMatches(bw, 31.25f)
+      || bwMatches(bw, 41.7f)
+      || bwMatches(bw, 62.5f)
+      || bwMatches(bw, 125.0f)
+      || bwMatches(bw, 250.0f)
+      || bwMatches(bw, 500.0f);
+#endif
+}
+
+static float defaultLoRaBandwidth() {
+#ifdef LORA_BW
+  if (isValidLoRaBandwidth((float)LORA_BW)) {
+    return (float)LORA_BW;
+  }
+#endif
+  return 125.0f;
+}
+
+static const char* skipSpacesConst(const char* s) {
+  while (s != NULL && *s == ' ') s++;
+  return s;
+}
+
+static bool parseUint32Strict(const char* s, uint32_t& out) {
+  if (!looksUnsignedInteger(s)) {
+    return false;
+  }
+
+  uint64_t n = 0;
+  s = skipSpacesConst(s);
+  while (*s >= '0' && *s <= '9') {
+    n = (n * 10) + (uint32_t)(*s - '0');
+    if (n > 0xFFFFFFFFULL) {
+      return false;
+    }
+    s++;
+  }
+  out = (uint32_t)n;
+  return true;
+}
+
+static int countSeparatedParts(const char* s, char separator) {
+  if (s == NULL || *s == 0) {
+    return 0;
+  }
+
+  int count = 1;
+  while (*s) {
+    if (*s++ == separator) {
+      count++;
+    }
+  }
+  return count;
+}
+
+static bool parseScheduledRadioArgs(const char* args, bool temporary, float& freq, float& bw,
+                                    uint8_t& sf, uint8_t& cr, uint32_t& start_time,
+                                    uint32_t& end_time) {
+  const int expected_parts = temporary ? 6 : 5;
+  args = skipSpacesConst(args);
+  if (countSeparatedParts(args, ',') != expected_parts) {
+    return false;
+  }
+  char local[96];
+  if (strlen(args) >= sizeof(local)) {
+    return false;
+  }
+  StrHelper::strncpy(local, args, sizeof(local));
+  const char* parts[6];
+  int num = mesh::Utils::parseTextParts(local, parts, expected_parts, ',');
+  if (num != expected_parts) {
+    return false;
+  }
+
+  uint32_t sf_u32 = 0;
+  uint32_t cr_u32 = 0;
+  if (!looksNumeric(parts[0]) || !looksNumeric(parts[1])
+      || !parseUint32Strict(parts[2], sf_u32)
+      || !parseUint32Strict(parts[3], cr_u32)
+      || !parseUint32Strict(parts[4], start_time)) {
+    return false;
+  }
+  if (sf_u32 > 255 || cr_u32 > 255) {
+    return false;
+  }
+
+  freq = atof(parts[0]);
+  bw = atof(parts[1]);
+  sf = (uint8_t)sf_u32;
+  cr = (uint8_t)cr_u32;
+  if (temporary && !parseUint32Strict(parts[5], end_time)) {
+    return false;
+  }
+  if (!temporary) {
+    end_time = 0;
+  }
+  return true;
+}
+
+static int16_t parseSnrDbX4(const char* s) {
+  float db = atof(s);
+  return (int16_t)(db * 4.0f + (db >= 0.0f ? 0.5f : -0.5f));
+}
+
+static void formatSnrDbX4(char* dest, size_t dest_len, int16_t snr_x4) {
+  int16_t v = snr_x4;
+  const char* sign = "";
+  if (v < 0) {
+    sign = "-";
+    v = -v;
+  }
+  snprintf(dest, dest_len, "%s%d.%02d", sign, v / 4, (v % 4) * 25);
+}
+
+static const char* retryPresetName(uint8_t preset) {
+  switch (preset) {
+    case RETRY_PRESET_INFRA: return "infra";
+    case RETRY_PRESET_ROOFTOP: return "rooftop";
+    case RETRY_PRESET_MOBILE: return "mobile";
+    default: return "custom";
+  }
+}
+
+static void markDirectRetryPrefsValid(NodePrefs* prefs) {
+  prefs->direct_retry_prefs_magic[0] = DIRECT_RETRY_PREFS_MAGIC_0;
+  prefs->direct_retry_prefs_magic[1] = DIRECT_RETRY_PREFS_MAGIC_1;
+}
+
+static void applyFloodRetryPreset(NodePrefs* prefs, uint8_t preset) {
+  if (preset == RETRY_PRESET_INFRA) {
+    prefs->flood_retry_attempts = FLOOD_RETRY_INFRA_COUNT;
+    prefs->flood_retry_max_path = FLOOD_RETRY_INFRA_MAX_PATH;
+  } else if (preset == RETRY_PRESET_MOBILE) {
+    prefs->flood_retry_attempts = FLOOD_RETRY_MOBILE_COUNT;
+    prefs->flood_retry_max_path = FLOOD_RETRY_MOBILE_MAX_PATH;
+  } else {
+    prefs->flood_retry_attempts = FLOOD_RETRY_ROOFTOP_COUNT;
+    prefs->flood_retry_max_path = FLOOD_RETRY_ROOFTOP_MAX_PATH;
+  }
+}
+
+static bool parseFloodRetryPathGate(const char* value, uint8_t& path_gate) {
+  if (value == NULL) {
+    return false;
+  }
+  if (strcmp(value, "off") == 0 || strcmp(value, "disabled") == 0 || strcmp(value, "disable") == 0) {
+    path_gate = FLOOD_RETRY_PATH_GATE_DISABLED;
+    return true;
+  }
+  return parseUint8Strict(value, 0, 63, path_gate);
+}
+
+static void formatFloodRetryPathGate(char* dest, uint8_t path_gate) {
+  if (path_gate == FLOOD_RETRY_PATH_GATE_DISABLED) {
+    strcpy(dest, "off");
+  } else {
+    sprintf(dest, "%u", (unsigned int)path_gate);
+  }
+}
+
+static bool parseFloodChannelBlockHops(const char* value, uint8_t& max_hops) {
+  if (value == NULL) {
+    return false;
+  }
+  value = skipSpacesConst(value);
+  if (strcmp(value, "all") == 0) {
+    max_hops = FLOOD_CHANNEL_BLOCK_HOPS_ALL;
+    return true;
+  }
+  return parseUint8Strict(value, 1, 7, max_hops);
+}
+
+static bool parseFloodChannelBlockRowHops(const char* value, uint8_t& max_hops) {
+  if (value == NULL) {
+    return false;
+  }
+  value = skipSpacesConst(value);
+  if (strcmp(value, "default") == 0 || strcmp(value, "def") == 0 || strcmp(value, "inherit") == 0) {
+    max_hops = FLOOD_CHANNEL_BLOCK_HOPS_INHERIT;
+    return true;
+  }
+  return parseFloodChannelBlockHops(value, max_hops);
+}
+
+static bool parseFloodChannelBlockHopAssignment(const char* text, bool allow_bare, uint8_t& max_hops) {
+  char token[16];
+  text = skipSpacesConst(text);
+  if (text == NULL || *text == 0) {
+    return false;
+  }
+
+  size_t len = 0;
+  while (text[len] && text[len] != ' ' && len + 1 < sizeof(token)) {
+    token[len] = text[len];
+    len++;
+  }
+  token[len] = 0;
+
+  const char* value = NULL;
+  if (strncmp(token, "h=", 2) == 0) {
+    value = token + 2;
+  } else if (strncmp(token, "hops=", 5) == 0) {
+    value = token + 5;
+  } else if (allow_bare) {
+    value = token;
+  } else {
+    return false;
+  }
+  return parseFloodChannelBlockRowHops(value, max_hops);
+}
+
+static bool looksFloodChannelBlockHopAssignment(const char* text) {
+  text = skipSpacesConst(text);
+  if (text == NULL || *text == 0) {
+    return false;
+  }
+  return (*text >= '0' && *text <= '9')
+      || strncmp(text, "h=", 2) == 0
+      || strncmp(text, "hops=", 5) == 0
+      || strncmp(text, "all", 3) == 0
+      || strncmp(text, "def", 3) == 0
+      || strncmp(text, "default", 7) == 0
+      || strncmp(text, "inherit", 7) == 0;
+}
+
+static bool trimFloodChannelBlockHopSuffix(char* name, uint8_t& max_hops) {
+  size_t len = strlen(name);
+  while (len > 0 && name[len - 1] == ' ') {
+    name[--len] = 0;
+  }
+  char* token = strrchr(name, ' ');
+  if (token == NULL) {
+    return true;
+  }
+  if (strncmp(token + 1, "h=", 2) != 0 && strncmp(token + 1, "hops=", 5) != 0) {
+    return true;
+  }
+  if (!parseFloodChannelBlockHopAssignment(token + 1, false, max_hops)) {
+    return false;
+  }
+  *token = 0;
+  return strlen(name) > 0;
+}
+
+static void formatFloodChannelBlockHops(char* dest, uint8_t max_hops) {
+  if (max_hops == FLOOD_CHANNEL_BLOCK_HOPS_ALL) {
+    strcpy(dest, "h=all");
+  } else {
+    sprintf(dest, "h>%u", (unsigned int)max_hops);
+  }
+}
+
+static void formatFloodRetryPrefixList(char* dest, const uint8_t prefixes[][FLOOD_RETRY_PREFIX_LEN],
+                                       uint8_t max_prefixes) {
+  char* out = dest;
+  bool first = true;
+  for (int i = 0; i < max_prefixes; i++) {
+    const uint8_t* prefix = prefixes[i];
+    if (prefix[0] == 0 && prefix[1] == 0 && prefix[2] == 0) {
+      continue;
+    }
+    if (!first) {
+      *out++ = ',';
+    }
+    mesh::Utils::toHex(out, prefix, FLOOD_RETRY_PREFIX_LEN);
+    out += FLOOD_RETRY_PREFIX_LEN * 2;
+    first = false;
+  }
+  *out = 0;
+}
+
+static bool parseFloodRetryPrefixList(uint8_t dest[][FLOOD_RETRY_PREFIX_LEN], uint8_t max_prefixes, const char* value) {
+  if (max_prefixes > FLOOD_RETRY_LIST_PREFIXES) {
+    return false;
+  }
+  uint8_t parsed[FLOOD_RETRY_LIST_PREFIXES][FLOOD_RETRY_PREFIX_LEN];
+  memset(parsed, 0, sizeof(parsed));
+  if (value == NULL || value[0] == 0 || strcmp(value, "none") == 0 || strcmp(value, "off") == 0) {
+    memcpy(dest, parsed, max_prefixes * FLOOD_RETRY_PREFIX_LEN);
+    return true;
+  }
+
+  char local[FLOOD_RETRY_LIST_TEXT_MAX];
+  StrHelper::strncpy(local, value, sizeof(local));
+  const char* parts[FLOOD_RETRY_LIST_PREFIXES + 1];
+  int num = mesh::Utils::parseTextParts(local, parts, FLOOD_RETRY_LIST_PREFIXES + 1);
+  if (num > max_prefixes) {
+    return false;
+  }
+  for (int i = 0; i < num; i++) {
+    if (strlen(parts[i]) != FLOOD_RETRY_PREFIX_LEN * 2) {
+      return false;
+    }
+    for (int j = 0; j < FLOOD_RETRY_PREFIX_LEN * 2; j++) {
+      if (!mesh::Utils::isHexChar(parts[i][j])) {
+        return false;
+      }
+    }
+    if (!mesh::Utils::fromHex(parsed[i], FLOOD_RETRY_PREFIX_LEN, parts[i])
+        || (parsed[i][0] == 0 && parsed[i][1] == 0 && parsed[i][2] == 0)) {
+      return false;
+    }
+  }
+  memcpy(dest, parsed, max_prefixes * FLOOD_RETRY_PREFIX_LEN);
+  return true;
+}
+
+static bool parseFloodChannelBlockKey(const char* text, uint8_t secret[PUB_KEY_SIZE], uint8_t& key_len) {
+  if (text == NULL || text[0] == 0) {
+    return false;
+  }
+
+  memset(secret, 0, PUB_KEY_SIZE);
+  if (text[0] == '#') {
+    if (!isValidName(text)) {
+      return false;
+    }
+    mesh::Utils::sha256(secret, CIPHER_KEY_SIZE, (const uint8_t*)text, strlen(text));
+    key_len = CIPHER_KEY_SIZE;
+    return true;
+  }
+
+  size_t hex_len = strlen(text);
+  if (!(hex_len == CIPHER_KEY_SIZE * 2 || hex_len == PUB_KEY_SIZE * 2)) {
+    return false;
+  }
+  for (size_t i = 0; i < hex_len; i++) {
+    if (!mesh::Utils::isHexChar(text[i])) {
+      return false;
+    }
+  }
+
+  key_len = (uint8_t)(hex_len / 2);
+  return mesh::Utils::fromHex(secret, key_len, text);
+}
+
+static bool parseFloodChannelBlockDotIndex(const char*& cursor, int& index) {
+  if (*cursor != '.') {
+    index = 0;
+    return true;
+  }
+
+  cursor++;
+  if (*cursor < '0' || *cursor > '9') {
+    return false;
+  }
+  int value = 0;
+  while (*cursor >= '0' && *cursor <= '9') {
+    value = (value * 10) + (*cursor - '0');
+    if (value > FLOOD_CHANNEL_BLOCK_SLOTS) {
+      return false;
+    }
+    cursor++;
+  }
+  if (value < 1) {
+    return false;
+  }
+  index = value;
+  return true;
+}
+
+static void copyTrimmedFloodChannelBlockName(char* dest, size_t dest_len, const char* src) {
+  src = skipSpacesConst(src);
+  StrHelper::strncpy(dest, src, dest_len);
+  size_t len = strlen(dest);
+  while (len > 0 && dest[len - 1] == ' ') {
+    dest[--len] = 0;
+  }
+}
+
+static void applyDirectRetryPreset(NodePrefs* prefs, uint8_t preset) {
+  prefs->retry_preset = preset;
+  if (preset == RETRY_PRESET_INFRA) {
+    prefs->direct_retry_attempts = DIRECT_RETRY_INFRA_COUNT;
+    prefs->direct_retry_base_ms = DIRECT_RETRY_INFRA_BASE_MS;
+    prefs->direct_retry_step_ms = DIRECT_RETRY_INFRA_STEP_MS;
+    prefs->direct_retry_snr_margin_x4 = DIRECT_RETRY_INFRA_MARGIN_X4;
+  } else if (preset == RETRY_PRESET_MOBILE) {
+    prefs->direct_retry_attempts = DIRECT_RETRY_MOBILE_COUNT;
+    prefs->direct_retry_base_ms = DIRECT_RETRY_MOBILE_BASE_MS;
+    prefs->direct_retry_step_ms = DIRECT_RETRY_MOBILE_STEP_MS;
+    prefs->direct_retry_snr_margin_x4 = DIRECT_RETRY_MOBILE_MARGIN_X4;
+  } else {
+    prefs->retry_preset = RETRY_PRESET_ROOFTOP;
+    prefs->direct_retry_attempts = DIRECT_RETRY_ROOFTOP_COUNT;
+    prefs->direct_retry_base_ms = DIRECT_RETRY_ROOFTOP_BASE_MS;
+    prefs->direct_retry_step_ms = DIRECT_RETRY_ROOFTOP_STEP_MS;
+    prefs->direct_retry_snr_margin_x4 = DIRECT_RETRY_ROOFTOP_MARGIN_X4;
+  }
+  applyFloodRetryPreset(prefs, prefs->retry_preset);
+  markDirectRetryPrefsValid(prefs);
+}
+
+static void setDefaultDirectRetryPrefs(NodePrefs* prefs) {
+  applyDirectRetryPreset(prefs, RETRY_PRESET_ROOFTOP);
+  prefs->direct_retry_cr_enabled = 1;
+  prefs->direct_retry_cr4_snr_x4 = DIRECT_RETRY_CR4_MIN_SNR_X4_DEFAULT;
+  prefs->direct_retry_cr5_snr_x4 = DIRECT_RETRY_CR5_MIN_SNR_X4_DEFAULT;
+  prefs->direct_retry_cr7_snr_x4 = DIRECT_RETRY_CR7_MIN_SNR_X4_DEFAULT;
+  prefs->direct_retry_cr8_snr_x4 = DIRECT_RETRY_CR8_MAX_SNR_X4_DEFAULT;
+  prefs->direct_retry_enabled = 1;
+  prefs->direct_retry_recent_enabled = DIRECT_RETRY_RECENT_DEFAULT;
+  markDirectRetryPrefsValid(prefs);
+}
+
+static bool directRetryPrefsValid(const NodePrefs* prefs) {
+  return prefs->direct_retry_prefs_magic[0] == DIRECT_RETRY_PREFS_MAGIC_0
+      && prefs->direct_retry_prefs_magic[1] == DIRECT_RETRY_PREFS_MAGIC_1;
+}
+
+static bool parseRetryPreset(const char* s, uint8_t& preset) {
+  if (strcmp(s, "infra") == 0 || strcmp(s, "0") == 0) {
+    preset = RETRY_PRESET_INFRA;
+    return true;
+  }
+  if (strcmp(s, "rooftop") == 0 || strcmp(s, "1") == 0) {
+    preset = RETRY_PRESET_ROOFTOP;
+    return true;
+  }
+  if (strcmp(s, "mobile") == 0 || strcmp(s, "2") == 0) {
+    preset = RETRY_PRESET_MOBILE;
+    return true;
+  }
+  return false;
+}
+
+static bool parseHashPrefix(const char* text, uint8_t* prefix, uint8_t& prefix_len) {
+  size_t hex_len = strlen(text);
+  if (hex_len == 0 || (hex_len & 1) || hex_len > RECENT_REPEATER_PREFIX_MAX_BYTES * 2) {
+    return false;
+  }
+  for (size_t i = 0; i < hex_len; i++) {
+    if (!mesh::Utils::isHexChar(text[i])) {
+      return false;
+    }
+  }
+  prefix_len = hex_len / 2;
+  return mesh::Utils::fromHex(prefix, prefix_len, text);
+}
+
+static void formatSnrDbX4Short(char* dest, size_t dest_len, int16_t snr_x4) {
+  formatSnrDbX4(dest, dest_len, snr_x4);
+  size_t len = strlen(dest);
+  if (len > 3 && dest[len - 1] == '0') {
+    dest[len - 1] = 0;
+  }
+}
+
 void CommonCLI::loadPrefs(FILESYSTEM* fs) {
+  bool is_fresh_install = false;
+  bool is_upgrade = false;
+  // Legacy binary prefs found -> rewrite them as /prefs.json. Deferred to the end
+  // of this function on purpose: savePrefs() also rewrites /mqtt_prefs, so saving
+  // before loadMQTTPrefs() below would flush freshly-defaulted observer settings
+  // over the user's stored broker/WiFi config.
+  bool needs_convert = false;
+
   if (fs->exists("/prefs.json")) {
 #if defined(RP2040_PLATFORM)
     File file = fs->open("/prefs.json", "r");
@@ -39,10 +654,44 @@ void CommonCLI::loadPrefs(FILESYSTEM* fs) {
       file.close();
     }
   } else if (fs->exists("/com_prefs")) {
-    loadPrefsInt(fs, "/com_prefs");
-    if (savePrefs(fs)) {  // save to new Serial prefs
-  //    fs->remove("/com_prefs");  // remove old
-    }
+    loadPrefsInt(fs, "/com_prefs");   // legacy binary layout
+    is_upgrade = true;
+    needs_convert = true;  // -> /prefs.json below (legacy file is left in place)
+  } else if (fs->exists("/node_prefs")) {
+    loadPrefsInt(fs, "/node_prefs");  // oldest filename
+    is_upgrade = true;  // Migrating from old filename
+    needs_convert = true;  // -> /prefs.json below (legacy file is left in place)
+  } else {
+    // File doesn't exist - set default bridge settings for fresh installs
+    is_fresh_install = true;
+    _prefs->bridge_pkt_src = 1;  // Default to RX (logRx) for new installs
+  }
+#ifdef WITH_MQTT_BRIDGE
+  // Load observer preferences (MQTT/WiFi/timezone/SNMP/alert) from /mqtt_prefs.
+  // Readers (MQTTBridge, AlertReporter, observer CLI) use _mqtt_prefs directly —
+  // these fields no longer exist in NodePrefs, so there is nothing to sync.
+  loadMQTTPrefs(fs);
+
+  // For MQTT bridge, migrate bridge.source to RX (logRx) only on fresh installs or upgrades
+  // so legacy "tx" is not the default. mqtt.rx / mqtt.tx are separate (fresh default: advert for TX)
+  if ((is_fresh_install || is_upgrade) && _prefs->bridge_pkt_src == 0) {
+    MESH_DEBUG_PRINTLN("MQTT Bridge: Migrating bridge.source from tx to rx (MQTT bridge default)");
+    _prefs->bridge_pkt_src = 1;  // Set to RX (logRx)
+    needs_convert = true;  // persisted by the single save below
+  }
+  // mqtt_rx_enabled: new field appended to end of MQTTPrefs. On upgrade from older firmware,
+  // the shorter /mqtt_prefs file won't contain it, so it keeps the default value (1 = on)
+  // set by setMQTTPrefsDefaults(). No explicit migration needed.
+#endif
+
+  if (needs_convert || _com_prefs_needs_upgrade) {
+    // Single write, after loadMQTTPrefs(): converts legacy binary prefs to
+    // /prefs.json and, when an old-format /com_prefs (legacy MQTT gap + trailing
+    // observer block) was detected, persists the recovered rx_boosted_gain/
+    // flood_max_* values and the observer settings loadMQTTPrefs carried over
+    // into /mqtt_prefs.
+    savePrefs(fs);
+    _com_prefs_needs_upgrade = false;
   }
 }
 
@@ -70,7 +719,7 @@ void CommonCLI::loadPrefsInt(FILESYSTEM* fs, const char* filename) {  // Legacy 
     file.read((uint8_t *)&_prefs->tx_delay_factor, sizeof(_prefs->tx_delay_factor));  // 84
     file.read((uint8_t *)&_prefs->guest_password[0], sizeof(_prefs->guest_password)); // 88
     file.read((uint8_t *)&_prefs->direct_tx_delay_factor, sizeof(_prefs->direct_tx_delay_factor)); // 104
-    file.read(pad, 4); // 108 : 4 bytes unused
+    file.read(pad, 4);                                                                             // 108
     file.read((uint8_t *)&_prefs->sf, sizeof(_prefs->sf));                                         // 112
     file.read((uint8_t *)&_prefs->cr, sizeof(_prefs->cr));                                         // 113
     file.read((uint8_t *)&_prefs->allow_read_only, sizeof(_prefs->allow_read_only));               // 114
@@ -90,19 +739,209 @@ void CommonCLI::loadPrefsInt(FILESYSTEM* fs, const char* filename) {  // Legacy 
     file.read((uint8_t *)&_prefs->bridge_channel, sizeof(_prefs->bridge_channel));                 // 135
     file.read((uint8_t *)&_prefs->bridge_secret, sizeof(_prefs->bridge_secret));                   // 136
     file.read((uint8_t *)&_prefs->powersaving_enabled, sizeof(_prefs->powersaving_enabled));       // 152
-    file.read(pad, 3);                                                                             // 153
+    file.read((uint8_t *)&_prefs->reboot_interval, sizeof(_prefs->reboot_interval));               // 153
+    file.read(pad, 2);                                                                             // 154
     file.read((uint8_t *)&_prefs->gps_enabled, sizeof(_prefs->gps_enabled));                       // 156
     file.read((uint8_t *)&_prefs->gps_interval, sizeof(_prefs->gps_interval));                     // 157
     file.read((uint8_t *)&_prefs->advert_loc_policy, sizeof (_prefs->advert_loc_policy));          // 161
     file.read((uint8_t *)&_prefs->discovery_mod_timestamp, sizeof(_prefs->discovery_mod_timestamp)); // 162
     file.read((uint8_t *)&_prefs->adc_multiplier, sizeof(_prefs->adc_multiplier));                 // 166
     file.read((uint8_t *)_prefs->owner_info, sizeof(_prefs->owner_info));                          // 170
-    file.read((uint8_t *)&_prefs->rx_boosted_gain, sizeof(_prefs->rx_boosted_gain));               // 290
-    file.read((uint8_t *)&_prefs->flood_max_unscoped, sizeof(_prefs->flood_max_unscoped));         // 291
-    file.read((uint8_t *)&_prefs->flood_max_advert, sizeof(_prefs->flood_max_advert));             // 292
-    file.read((uint8_t *)&_prefs->radio_fem_rxgain, sizeof(_prefs->radio_fem_rxgain));             // 293
-    file.read((uint8_t *)&_prefs->cad_enabled, sizeof(_prefs->cad_enabled));                       // 294
+    // MQTT/observer settings are no longer stored in /com_prefs — they live in
+    // /mqtt_prefs (loaded by loadMQTTPrefs). Old fork firmware wrote a zero-filled
+    // MQTT gap here followed by a trailing observer block; detect that layout by the
+    // extra length, skip the gap, and recover the tail so those settings survive
+    // the upgrade (the file is rewritten in the new layout by loadPrefs afterwards).
+    // Defaults for the trailing fields that older/shorter files may not contain.
+    // (upstream defaults: FEM RX gain on, CAD off) — overwritten below if present.
+    _prefs->radio_fem_rxgain = 1;
+    _prefs->cad_enabled = 0;
+    // A remainder larger than the smallest legacy MQTT gap (864) means an old fork
+    // file with the zero-filled gap; detect and recover it below. Anything smaller
+    // (upstream/flex 5-byte tails, or the ~384-byte keymind retry tail) takes the
+    // normal path: guarded 290-294 reads, then the keymind retry tail whose absence
+    // in shorter files is detected via direct_retry_prefs_magic.
+    size_t extra = file.available();
+    bool has_flood_retry_prefs = false;  // set when the keymind flood-retry tail is read below
+    if (extra > LEGACY_MQTT_GAP_3SLOT) {
+      _com_prefs_needs_upgrade = true;
+      size_t gap = 0;
+      if (extra > LEGACY_MQTT_GAP_6SLOT && extra <= LEGACY_MQTT_GAP_6SLOT + LEGACY_OBS_TAIL_MAX) {
+        gap = LEGACY_MQTT_GAP_6SLOT;
+      } else if (extra > LEGACY_MQTT_GAP_3SLOT && extra <= LEGACY_MQTT_GAP_3SLOT + LEGACY_OBS_TAIL_MAX) {
+        gap = LEGACY_MQTT_GAP_3SLOT;
+      }
+      // Unrecognized legacy sizes (e.g. pre-slot-era files) leave gap == 0: the tail
+      // is not read and everything past owner_info degrades to defaults.
+      if (gap > 0) {
+        uint8_t skip_buf[64];
+        size_t remaining = gap;
+        while (remaining > 0) {
+          size_t n = remaining > sizeof(skip_buf) ? sizeof(skip_buf) : remaining;
+          file.read(skip_buf, n);
+          remaining -= n;
+        }
+        file.read((uint8_t *)&_prefs->rx_boosted_gain, sizeof(_prefs->rx_boosted_gain));
+        // Tail layout: flood_max_unscoped, flood_max_advert, then the snmp fields —
+        // except legacy flex-branch files where snmp starts right after
+        // rx_boosted_gain (no flood_max_*). Same heuristic the old firmware used:
+        // snmp_enabled is 0/1 and the first community char is printable (> 64).
+        uint8_t b1 = 0, b2 = 0;
+        bool have_flood_bytes = file.available() >= 2;
+        if (have_flood_bytes) {
+          file.read(&b1, 1);
+          file.read(&b2, 1);
+        }
+#ifdef WITH_MQTT_BRIDGE
+        // Pre-fill with the same defaults applyMQTTDefaults() uses, so fields a
+        // shorter (older) tail doesn't contain degrade to defaults when applied.
+        memset(&_legacy_tail, 0, sizeof(_legacy_tail));
+        strncpy(_legacy_tail.snmp_community, "public", sizeof(_legacy_tail.snmp_community) - 1);
+        _legacy_tail.radio_watchdog_minutes = 5;
+        _legacy_tail.alert_wifi_minutes = 30;
+        _legacy_tail.alert_mqtt_minutes = 240;
+        _legacy_tail.alert_min_interval_min = 60;
+#endif
+        if (have_flood_bytes && b1 <= 1 && b2 > 64) {
+          // Legacy variant: no flood_max_* — b1/b2 are snmp_enabled + community[0]
+#ifdef WITH_MQTT_BRIDGE
+          _legacy_tail.snmp_enabled = b1;
+          _legacy_tail.snmp_community[0] = (char) b2;
+          if (file.available() >= (int)(sizeof(_legacy_tail.snmp_community) - 1)) {
+            file.read((uint8_t *)&_legacy_tail.snmp_community[1], sizeof(_legacy_tail.snmp_community) - 1);
+          }
+#endif
+        } else if (have_flood_bytes) {
+          _prefs->flood_max_unscoped = b1;
+          _prefs->flood_max_advert = b2;
+#ifdef WITH_MQTT_BRIDGE
+          if (file.available() >= (int)sizeof(_legacy_tail.snmp_enabled)) {
+            file.read((uint8_t *)&_legacy_tail.snmp_enabled, sizeof(_legacy_tail.snmp_enabled));
+          }
+          if (file.available() >= (int)sizeof(_legacy_tail.snmp_community)) {
+            file.read((uint8_t *)&_legacy_tail.snmp_community, sizeof(_legacy_tail.snmp_community));
+          }
+#endif
+        }
+#ifdef WITH_MQTT_BRIDGE
+        if (file.available() >= (int)sizeof(_legacy_tail.radio_watchdog_minutes)) {
+          file.read((uint8_t *)&_legacy_tail.radio_watchdog_minutes, sizeof(_legacy_tail.radio_watchdog_minutes));
+        }
+        if (file.available() >= (int)sizeof(_legacy_tail.alert_enabled)) {
+          file.read((uint8_t *)&_legacy_tail.alert_enabled, sizeof(_legacy_tail.alert_enabled));
+        }
+        if (file.available() >= (int)sizeof(_legacy_tail.alert_psk_hex)) {
+          file.read((uint8_t *)&_legacy_tail.alert_psk_hex, sizeof(_legacy_tail.alert_psk_hex));
+        }
+        if (file.available() >= (int)sizeof(_legacy_tail.alert_wifi_minutes)) {
+          file.read((uint8_t *)&_legacy_tail.alert_wifi_minutes, sizeof(_legacy_tail.alert_wifi_minutes));
+        }
+        if (file.available() >= (int)sizeof(_legacy_tail.alert_mqtt_minutes)) {
+          file.read((uint8_t *)&_legacy_tail.alert_mqtt_minutes, sizeof(_legacy_tail.alert_mqtt_minutes));
+        }
+        if (file.available() >= (int)sizeof(_legacy_tail.alert_min_interval_min)) {
+          file.read((uint8_t *)&_legacy_tail.alert_min_interval_min, sizeof(_legacy_tail.alert_min_interval_min));
+        }
+        if (file.available() >= (int)sizeof(_legacy_tail.alert_hashtag)) {
+          file.read((uint8_t *)&_legacy_tail.alert_hashtag, sizeof(_legacy_tail.alert_hashtag));
+        }
+        if (file.available() >= (int)sizeof(_legacy_tail.alert_region)) {
+          file.read((uint8_t *)&_legacy_tail.alert_region, sizeof(_legacy_tail.alert_region));
+        }
+        _legacy_tail.snmp_enabled = constrain(_legacy_tail.snmp_enabled, 0, 1);
+        _legacy_tail.radio_watchdog_minutes = constrain(_legacy_tail.radio_watchdog_minutes, 0, 120);
+        _legacy_tail.alert_enabled = constrain(_legacy_tail.alert_enabled, 0, 1);
+        _legacy_tail.snmp_community[sizeof(_legacy_tail.snmp_community) - 1] = '\0';
+        _legacy_tail.alert_psk_hex[sizeof(_legacy_tail.alert_psk_hex) - 1] = '\0';
+        _legacy_tail.alert_hashtag[sizeof(_legacy_tail.alert_hashtag) - 1] = '\0';
+        _legacy_tail.alert_region[sizeof(_legacy_tail.alert_region) - 1] = '\0';
+        _legacy_tail.valid = true;
+#endif
+      }
+    } else {
+      if (file.available() >= (int)sizeof(_prefs->rx_boosted_gain)) {
+        file.read((uint8_t *)&_prefs->rx_boosted_gain, sizeof(_prefs->rx_boosted_gain));
+      }
+      if (file.available() >= (int)sizeof(_prefs->flood_max_unscoped)) {
+        file.read((uint8_t *)&_prefs->flood_max_unscoped, sizeof(_prefs->flood_max_unscoped));
+      }
+      if (file.available() >= (int)sizeof(_prefs->flood_max_advert)) {
+        file.read((uint8_t *)&_prefs->flood_max_advert, sizeof(_prefs->flood_max_advert));
+      }
+      if (file.available() >= (int)sizeof(_prefs->radio_fem_rxgain)) {   // 293
+        file.read((uint8_t *)&_prefs->radio_fem_rxgain, sizeof(_prefs->radio_fem_rxgain));
+      }
+      if (file.available() >= (int)sizeof(_prefs->cad_enabled)) {        // 294
+        file.read((uint8_t *)&_prefs->cad_enabled, sizeof(_prefs->cad_enabled));
+      }
     // next: 295
+    file.read((uint8_t *)&_prefs->retry_preset, sizeof(_prefs->retry_preset));                     // 295
+    file.read((uint8_t *)&_prefs->direct_retry_attempts, sizeof(_prefs->direct_retry_attempts));   // 296
+    file.read((uint8_t *)&_prefs->direct_retry_base_ms, sizeof(_prefs->direct_retry_base_ms));     // 297
+    file.read((uint8_t *)&_prefs->direct_retry_step_ms, sizeof(_prefs->direct_retry_step_ms));     // 299
+    file.read((uint8_t *)&_prefs->direct_retry_snr_margin_x4, sizeof(_prefs->direct_retry_snr_margin_x4)); // 301
+    file.read((uint8_t *)&_prefs->direct_retry_cr4_snr_x4, sizeof(_prefs->direct_retry_cr4_snr_x4)); // 303
+    file.read((uint8_t *)&_prefs->direct_retry_cr5_snr_x4, sizeof(_prefs->direct_retry_cr5_snr_x4)); // 304
+    file.read((uint8_t *)&_prefs->direct_retry_cr7_snr_x4, sizeof(_prefs->direct_retry_cr7_snr_x4)); // 305
+    file.read((uint8_t *)&_prefs->direct_retry_cr8_snr_x4, sizeof(_prefs->direct_retry_cr8_snr_x4)); // 306
+    file.read((uint8_t *)&_prefs->direct_retry_enabled, sizeof(_prefs->direct_retry_enabled));       // 307
+    file.read((uint8_t *)&_prefs->direct_retry_cr_enabled, sizeof(_prefs->direct_retry_cr_enabled)); // 308
+    file.read((uint8_t *)&_prefs->direct_retry_prefs_magic, sizeof(_prefs->direct_retry_prefs_magic)); // 309
+    memset(_prefs->flood_retry_prefixes, 0, sizeof(_prefs->flood_retry_prefixes));
+    _prefs->flood_retry_bridge_enabled = 0;
+    memset(_prefs->flood_retry_bridge_buckets, 0, sizeof(_prefs->flood_retry_bridge_buckets));
+    memset(_prefs->flood_retry_ignore_prefixes, 0, sizeof(_prefs->flood_retry_ignore_prefixes));
+    _prefs->flood_retry_advert_enabled = FLOOD_RETRY_ADVERT_DEFAULT;
+    _prefs->battery_alert_enabled = 0;
+    _prefs->battery_alert_low_percent = BATTERY_ALERT_LOW_PERCENT_DEFAULT;
+    _prefs->battery_alert_critical_percent = BATTERY_ALERT_CRITICAL_PERCENT_DEFAULT;
+    _prefs->direct_retry_recent_enabled = DIRECT_RETRY_RECENT_DEFAULT;
+    _prefs->flood_channel_data_enabled = 1;
+    _prefs->flood_channel_block_max_hops = FLOOD_CHANNEL_BLOCK_HOPS_ALL;
+    _prefs->flood_channel_data_max_hops = FLOOD_CHANNEL_BLOCK_HOPS_ALL;
+    has_flood_retry_prefs = file.available() >= 2;
+    if (has_flood_retry_prefs) {
+      file.read((uint8_t *)&_prefs->flood_retry_attempts, sizeof(_prefs->flood_retry_attempts));     // 311
+      file.read((uint8_t *)&_prefs->flood_retry_max_path, sizeof(_prefs->flood_retry_max_path));     // 312
+      if (file.available() >= (int)sizeof(_prefs->flood_retry_prefixes)) {
+        file.read((uint8_t *)&_prefs->flood_retry_prefixes[0][0], sizeof(_prefs->flood_retry_prefixes));
+      }
+      if (file.available() >= (int)sizeof(_prefs->flood_retry_bridge_enabled)) {
+        file.read((uint8_t *)&_prefs->flood_retry_bridge_enabled, sizeof(_prefs->flood_retry_bridge_enabled));
+      }
+      if (file.available() >= (int)sizeof(_prefs->flood_retry_bridge_buckets)) {
+        file.read((uint8_t *)&_prefs->flood_retry_bridge_buckets[0][0][0], sizeof(_prefs->flood_retry_bridge_buckets));
+      }
+      if (file.available() >= (int)sizeof(_prefs->flood_retry_ignore_prefixes)) {
+        file.read((uint8_t *)&_prefs->flood_retry_ignore_prefixes[0][0], sizeof(_prefs->flood_retry_ignore_prefixes));
+      }
+      if (file.available() >= (int)sizeof(_prefs->flood_retry_advert_enabled)) {
+        file.read((uint8_t *)&_prefs->flood_retry_advert_enabled, sizeof(_prefs->flood_retry_advert_enabled));
+      }
+      if (file.available() >= (int)sizeof(_prefs->battery_alert_enabled)) {
+        file.read((uint8_t *)&_prefs->battery_alert_enabled, sizeof(_prefs->battery_alert_enabled));
+      }
+      if (file.available() >= (int)sizeof(_prefs->battery_alert_low_percent)) {
+        file.read((uint8_t *)&_prefs->battery_alert_low_percent, sizeof(_prefs->battery_alert_low_percent));
+      }
+      if (file.available() >= (int)sizeof(_prefs->battery_alert_critical_percent)) {
+        file.read((uint8_t *)&_prefs->battery_alert_critical_percent, sizeof(_prefs->battery_alert_critical_percent));
+      }
+      if (file.available() >= (int)sizeof(_prefs->direct_retry_recent_enabled)) {
+        file.read((uint8_t *)&_prefs->direct_retry_recent_enabled, sizeof(_prefs->direct_retry_recent_enabled));
+      }
+      if (file.available() >= (int)sizeof(_prefs->flood_channel_data_enabled)) {
+        file.read((uint8_t *)&_prefs->flood_channel_data_enabled, sizeof(_prefs->flood_channel_data_enabled));
+      }
+      if (file.available() >= (int)sizeof(_prefs->flood_channel_block_max_hops)) {
+        file.read((uint8_t *)&_prefs->flood_channel_block_max_hops, sizeof(_prefs->flood_channel_block_max_hops));
+      }
+      if (file.available() >= (int)sizeof(_prefs->flood_channel_data_max_hops)) {
+        file.read((uint8_t *)&_prefs->flood_channel_data_max_hops, sizeof(_prefs->flood_channel_data_max_hops));
+      }
+    }
+    // next: 674
+    }
 
     // sanitise bad pref values
     _prefs->rx_delay_base = constrain(_prefs->rx_delay_base, 0, 20.0f);
@@ -110,13 +949,14 @@ void CommonCLI::loadPrefsInt(FILESYSTEM* fs, const char* filename) {  // Legacy 
     _prefs->direct_tx_delay_factor = constrain(_prefs->direct_tx_delay_factor, 0, 2.0f);
     _prefs->airtime_factor = constrain(_prefs->airtime_factor, 0, 9.0f);
     _prefs->freq = constrain(_prefs->freq, 150.0f, 2500.0f);
-    _prefs->bw = constrain(_prefs->bw, 7.8f, 500.0f);
+    _prefs->bw = isValidLoRaBandwidth(_prefs->bw) ? _prefs->bw : defaultLoRaBandwidth();
     _prefs->sf = constrain(_prefs->sf, 5, 12);
     _prefs->cr = constrain(_prefs->cr, 5, 8);
     _prefs->tx_power_dbm = constrain(_prefs->tx_power_dbm, -9, 30);
     _prefs->multi_acks = constrain(_prefs->multi_acks, 0, 1);
     _prefs->adc_multiplier = constrain(_prefs->adc_multiplier, 0.0f, 10.0f);
     _prefs->path_hash_mode = constrain(_prefs->path_hash_mode, 0, 2);   // NOTE: mode 3 reserved for future
+    _prefs->loop_detect = constrain(_prefs->loop_detect, 0, 3);          // LOOP_DETECT_OFF..LOOP_DETECT_STRICT
 
     // sanitise bad bridge pref values
     _prefs->bridge_enabled = constrain(_prefs->bridge_enabled, 0, 1);
@@ -126,15 +966,57 @@ void CommonCLI::loadPrefsInt(FILESYSTEM* fs, const char* filename) {  // Legacy 
     _prefs->bridge_channel = constrain(_prefs->bridge_channel, 0, 14);
 
     _prefs->powersaving_enabled = constrain(_prefs->powersaving_enabled, 0, 1);
+    _prefs->reboot_interval = constrain(_prefs->reboot_interval, 0, 255);
 
     _prefs->gps_enabled = constrain(_prefs->gps_enabled, 0, 1);
     _prefs->advert_loc_policy = constrain(_prefs->advert_loc_policy, 0, 2);
 
-    // sanitise settings
     _prefs->rx_boosted_gain = constrain(_prefs->rx_boosted_gain, 0, 1); // boolean
     _prefs->radio_fem_rxgain = constrain(_prefs->radio_fem_rxgain, 0, 1); // boolean
     _prefs->radio_fem_txgain = constrain(_prefs->radio_fem_txgain, 0, 1); // boolean
     _prefs->cad_enabled = constrain(_prefs->cad_enabled, 0, 1); // boolean
+    if (!directRetryPrefsValid(_prefs)) {
+      setDefaultDirectRetryPrefs(_prefs);
+      memset(_prefs->flood_retry_prefixes, 0, sizeof(_prefs->flood_retry_prefixes));
+      _prefs->flood_retry_bridge_enabled = 0;
+      memset(_prefs->flood_retry_bridge_buckets, 0, sizeof(_prefs->flood_retry_bridge_buckets));
+      memset(_prefs->flood_retry_ignore_prefixes, 0, sizeof(_prefs->flood_retry_ignore_prefixes));
+      _prefs->flood_retry_advert_enabled = FLOOD_RETRY_ADVERT_DEFAULT;
+    } else if (!has_flood_retry_prefs) {
+      applyFloodRetryPreset(_prefs, _prefs->retry_preset);
+    }
+    if (_prefs->retry_preset > RETRY_PRESET_MOBILE && _prefs->retry_preset != RETRY_PRESET_CUSTOM) {
+      _prefs->retry_preset = RETRY_PRESET_CUSTOM;
+    }
+    _prefs->direct_retry_attempts = constrain(_prefs->direct_retry_attempts, 1, 15);
+    _prefs->direct_retry_base_ms = constrain(_prefs->direct_retry_base_ms, 10, 5000);
+    _prefs->direct_retry_step_ms = constrain(_prefs->direct_retry_step_ms, 0, 5000);
+    _prefs->direct_retry_snr_margin_x4 = constrain(_prefs->direct_retry_snr_margin_x4, 0, 160);
+    _prefs->direct_retry_enabled = constrain(_prefs->direct_retry_enabled, 0, 1);
+    _prefs->direct_retry_cr_enabled = constrain(_prefs->direct_retry_cr_enabled, 0, 1);
+    _prefs->flood_retry_attempts = constrain(_prefs->flood_retry_attempts, 0, 15);
+    if (_prefs->flood_retry_max_path != FLOOD_RETRY_PATH_GATE_DISABLED) {
+      _prefs->flood_retry_max_path = constrain(_prefs->flood_retry_max_path, 0, 63);
+    }
+    _prefs->flood_retry_bridge_enabled = constrain(_prefs->flood_retry_bridge_enabled, 0, 1);
+    _prefs->flood_retry_advert_enabled = constrain(_prefs->flood_retry_advert_enabled, 0, 1);
+    _prefs->battery_alert_enabled = constrain(_prefs->battery_alert_enabled, 0, 1);
+    _prefs->direct_retry_recent_enabled = constrain(_prefs->direct_retry_recent_enabled, 0, 1);
+    _prefs->flood_channel_data_enabled = constrain(_prefs->flood_channel_data_enabled, 0, 1);
+    if (_prefs->flood_channel_block_max_hops != FLOOD_CHANNEL_BLOCK_HOPS_ALL
+        && (_prefs->flood_channel_block_max_hops < 1 || _prefs->flood_channel_block_max_hops > 7)) {
+      _prefs->flood_channel_block_max_hops = FLOOD_CHANNEL_BLOCK_HOPS_ALL;
+    }
+    if (_prefs->flood_channel_data_max_hops != FLOOD_CHANNEL_BLOCK_HOPS_ALL
+        && (_prefs->flood_channel_data_max_hops < 1 || _prefs->flood_channel_data_max_hops > 7)) {
+      _prefs->flood_channel_data_max_hops = FLOOD_CHANNEL_BLOCK_HOPS_ALL;
+    }
+    if (_prefs->battery_alert_low_percent < 1
+        || _prefs->battery_alert_low_percent > 100
+        || _prefs->battery_alert_critical_percent >= _prefs->battery_alert_low_percent) {
+      _prefs->battery_alert_low_percent = BATTERY_ALERT_LOW_PERCENT_DEFAULT;
+      _prefs->battery_alert_critical_percent = BATTERY_ALERT_CRITICAL_PERCENT_DEFAULT;
+    }
 
     file.close();
   }
@@ -149,19 +1031,311 @@ bool CommonCLI::savePrefs(FILESYSTEM* fs) {
 #else
   File file = fs->open("/prefs.json", "w", true);
 #endif
+  bool success = false;
   if (file) {
-    bool success = _prefs->saveSerial(file);
+    success = _prefs->saveSerial(file);
     file.close();
-    return success;
   }
-  return false;
+#ifdef WITH_MQTT_BRIDGE
+  // Observer config (MQTT/WiFi/timezone/SNMP/alert) is persisted separately. The
+  // observer CLI writes _mqtt_prefs directly, so no NodePrefs->MQTTPrefs sync runs.
+  saveMQTTPrefs(fs);
+#endif
+  return success;
 }
+
+#ifdef WITH_MQTT_BRIDGE
+// Set default values for MQTT preferences (used when file doesn't exist or is corrupted)
+static void setMQTTPrefsDefaults(MQTTPrefs* prefs) {
+  applyMQTTDefaults(prefs);
+}
+
+static File openMqttPrefsRead(FILESYSTEM* fs) {
+#if defined(RP2040_PLATFORM)
+  return fs->open("/mqtt_prefs", "r");
+#else
+  return fs->open("/mqtt_prefs");
+#endif
+}
+
+void CommonCLI::loadMQTTPrefs(FILESYSTEM* fs) {
+  // Initialize with defaults first
+  setMQTTPrefsDefaults(&_mqtt_prefs);
+  _mqtt_prefs_hold = false;
+
+  // Whether the loaded /mqtt_prefs already contained the observer fields (snmp/
+  // watchdog/alert) appended in Phase 2 — if not, they may be carried over from an
+  // old-format /com_prefs trailing block below.
+  bool has_observer_fields = false;
+
+  bool file_existed = fs->exists("/mqtt_prefs");
+  if (file_existed) {
+    // First, peek the header to see if this is a versioned file.
+    File file = openMqttPrefsRead(fs);
+    bool versioned = false;
+    if (file) {
+      size_t file_size = file.size();
+      if (file_size >= sizeof(MQTTPrefsHeader)) {
+        MQTTPrefsHeader hdr;
+        if (file.read((uint8_t *)&hdr, sizeof(hdr)) == sizeof(hdr)
+            && memcmp(hdr.magic, MQTT_PREFS_MAGIC, sizeof(hdr.magic)) == 0) {
+          versioned = true;
+          if (hdr.version == MQTT_PREFS_VERSION) {
+            // Current version: the payload follows the header. Read up to
+            // sizeof(MQTTPrefs); a shorter payload (an earlier v1 firmware that
+            // hadn't appended a tail field) leaves the trailing fields at their
+            // defaults, and a longer one (a future append) is truncated harmlessly.
+            size_t payload_avail = file_size - sizeof(hdr);
+            size_t to_read = payload_avail < sizeof(_mqtt_prefs) ? payload_avail : sizeof(_mqtt_prefs);
+            size_t got = file.read((uint8_t *)&_mqtt_prefs, to_read);
+            if (got != to_read) {
+              setMQTTPrefsDefaults(&_mqtt_prefs);
+            } else {
+              has_observer_fields = true;  // observer tail is part of the v1 payload
+            }
+          } else {
+            // Unknown (newer) version: don't risk misreading a layout we don't know.
+            // Keep defaults for this boot and hold the file so later savePrefs()
+            // calls can't overwrite the newer config (no downgrade).
+            _mqtt_prefs_hold = true;
+            MESH_DEBUG_PRINTLN("MQTT: /mqtt_prefs version unsupported, using defaults (file preserved)");
+          }
+        }
+      }
+      file.close();
+    }
+
+    if (!versioned) {
+      // Headerless (legacy) file. Detect the historical on-disk layout by size,
+      // migrate it into the compact versioned struct, and re-save — which adds the
+      // header and drops the vestigial `_legacy_*` fields. Reopen because the peek
+      // above advanced the read cursor past the (non-matching) leading bytes.
+      File file = openMqttPrefsRead(fs);
+      if (file) {
+        size_t file_size = file.size();
+
+        // Detect old (pre-slot) format by file size.
+        // Old MQTTPrefs was ~472 bytes (no slot fields).
+        // If the file is smaller than the new struct but close to OldMQTTPrefs size,
+        // read it with the old layout and migrate.
+        if (file_size > 0 && file_size <= sizeof(OldMQTTPrefs)) {
+          OldMQTTPrefs old_prefs;
+          memset(&old_prefs, 0, sizeof(old_prefs));
+          size_t bytes_read = file.read((uint8_t *)&old_prefs, file_size < sizeof(old_prefs) ? file_size : sizeof(old_prefs));
+          file.close();
+
+          if (bytes_read > 0) {
+            MESH_DEBUG_PRINTLN("MQTT: Migrating old-format prefs to versioned layout");
+
+            // Copy common fields (identical layout at start of both structs)
+            memcpy(_mqtt_prefs.mqtt_origin, old_prefs.mqtt_origin, sizeof(_mqtt_prefs.mqtt_origin));
+            memcpy(_mqtt_prefs.mqtt_iata, old_prefs.mqtt_iata, sizeof(_mqtt_prefs.mqtt_iata));
+            _mqtt_prefs.mqtt_status_enabled = old_prefs.mqtt_status_enabled;
+            _mqtt_prefs.mqtt_packets_enabled = old_prefs.mqtt_packets_enabled;
+            _mqtt_prefs.mqtt_raw_enabled = old_prefs.mqtt_raw_enabled;
+            _mqtt_prefs.mqtt_tx_enabled = old_prefs.mqtt_tx_enabled;
+            _mqtt_prefs.mqtt_status_interval = old_prefs.mqtt_status_interval;
+            memcpy(_mqtt_prefs.wifi_ssid, old_prefs.wifi_ssid, sizeof(_mqtt_prefs.wifi_ssid));
+            memcpy(_mqtt_prefs.wifi_password, old_prefs.wifi_password, sizeof(_mqtt_prefs.wifi_password));
+            _mqtt_prefs.wifi_power_save = old_prefs.wifi_power_save;
+            memcpy(_mqtt_prefs.timezone_string, old_prefs.timezone_string, sizeof(_mqtt_prefs.timezone_string));
+            _mqtt_prefs.timezone_offset = old_prefs.timezone_offset;
+
+            // Migrate shared auth fields
+            memcpy(_mqtt_prefs.mqtt_owner_public_key, old_prefs.mqtt_owner_public_key, sizeof(_mqtt_prefs.mqtt_owner_public_key));
+            memcpy(_mqtt_prefs.mqtt_email, old_prefs.mqtt_email, sizeof(_mqtt_prefs.mqtt_email));
+
+            // Migrate analyzer presets to slots
+            if (old_prefs.mqtt_analyzer_us_enabled == 1) {
+              strncpy(_mqtt_prefs.mqtt_slot_preset[0], "analyzer-us", sizeof(_mqtt_prefs.mqtt_slot_preset[0]) - 1);
+            } else {
+              strncpy(_mqtt_prefs.mqtt_slot_preset[0], "none", sizeof(_mqtt_prefs.mqtt_slot_preset[0]) - 1);
+            }
+            if (old_prefs.mqtt_analyzer_eu_enabled == 1) {
+              strncpy(_mqtt_prefs.mqtt_slot_preset[1], "analyzer-eu", sizeof(_mqtt_prefs.mqtt_slot_preset[1]) - 1);
+            } else {
+              strncpy(_mqtt_prefs.mqtt_slot_preset[1], "none", sizeof(_mqtt_prefs.mqtt_slot_preset[1]) - 1);
+            }
+
+            // Migrate custom server to slot 3
+            if (old_prefs.mqtt_server[0] != '\0' && old_prefs.mqtt_port > 0) {
+              strncpy(_mqtt_prefs.mqtt_slot_preset[2], "custom", sizeof(_mqtt_prefs.mqtt_slot_preset[2]) - 1);
+              strncpy(_mqtt_prefs.mqtt_slot_host[2], old_prefs.mqtt_server, sizeof(_mqtt_prefs.mqtt_slot_host[2]) - 1);
+              _mqtt_prefs.mqtt_slot_port[2] = old_prefs.mqtt_port;
+              strncpy(_mqtt_prefs.mqtt_slot_username[2], old_prefs.mqtt_username, sizeof(_mqtt_prefs.mqtt_slot_username[2]) - 1);
+              strncpy(_mqtt_prefs.mqtt_slot_password[2], old_prefs.mqtt_password, sizeof(_mqtt_prefs.mqtt_slot_password[2]) - 1);
+            } else {
+              strncpy(_mqtt_prefs.mqtt_slot_preset[2], "none", sizeof(_mqtt_prefs.mqtt_slot_preset[2]) - 1);
+            }
+
+            // Save migrated prefs in the versioned format
+            saveMQTTPrefs(fs);
+          }
+        } else if (file_size > 0 && file_size <= sizeof(ThreeSlotMQTTPrefs)) {
+          // 3-slot format → compact 6-slot migration
+          // Array sizes changed from [3] to [6], shifting all field offsets.
+          // Read into old layout struct and field-copy to new layout.
+          ThreeSlotMQTTPrefs old3;
+          memset(&old3, 0, sizeof(old3));
+          size_t bytes_to_read = file_size < sizeof(old3) ? file_size : sizeof(old3);
+          size_t bytes_read = file.read((uint8_t *)&old3, bytes_to_read);
+          file.close();
+
+          if (bytes_read > 0) {
+            MESH_DEBUG_PRINTLN("MQTT: Migrating 3-slot prefs to versioned layout");
+
+            // Copy non-slot fields (identical layout)
+            memcpy(_mqtt_prefs.mqtt_origin, old3.mqtt_origin, sizeof(_mqtt_prefs.mqtt_origin));
+            memcpy(_mqtt_prefs.mqtt_iata, old3.mqtt_iata, sizeof(_mqtt_prefs.mqtt_iata));
+            _mqtt_prefs.mqtt_status_enabled = old3.mqtt_status_enabled;
+            _mqtt_prefs.mqtt_packets_enabled = old3.mqtt_packets_enabled;
+            _mqtt_prefs.mqtt_raw_enabled = old3.mqtt_raw_enabled;
+            _mqtt_prefs.mqtt_tx_enabled = old3.mqtt_tx_enabled;
+            _mqtt_prefs.mqtt_status_interval = old3.mqtt_status_interval;
+            memcpy(_mqtt_prefs.wifi_ssid, old3.wifi_ssid, sizeof(_mqtt_prefs.wifi_ssid));
+            memcpy(_mqtt_prefs.wifi_password, old3.wifi_password, sizeof(_mqtt_prefs.wifi_password));
+            _mqtt_prefs.wifi_power_save = old3.wifi_power_save;
+            memcpy(_mqtt_prefs.timezone_string, old3.timezone_string, sizeof(_mqtt_prefs.timezone_string));
+            _mqtt_prefs.timezone_offset = old3.timezone_offset;
+
+            // Copy slot fields for indices 0-2 from old layout
+            for (int i = 0; i < 3; i++) {
+              memcpy(_mqtt_prefs.mqtt_slot_preset[i], old3.mqtt_slot_preset[i], sizeof(_mqtt_prefs.mqtt_slot_preset[i]));
+              memcpy(_mqtt_prefs.mqtt_slot_host[i], old3.mqtt_slot_host[i], sizeof(_mqtt_prefs.mqtt_slot_host[i]));
+              _mqtt_prefs.mqtt_slot_port[i] = old3.mqtt_slot_port[i];
+              memcpy(_mqtt_prefs.mqtt_slot_username[i], old3.mqtt_slot_username[i], sizeof(_mqtt_prefs.mqtt_slot_username[i]));
+              memcpy(_mqtt_prefs.mqtt_slot_password[i], old3.mqtt_slot_password[i], sizeof(_mqtt_prefs.mqtt_slot_password[i]));
+              memcpy(_mqtt_prefs.mqtt_slot_token[i], old3.mqtt_slot_token[i], sizeof(_mqtt_prefs.mqtt_slot_token[i]));
+              memcpy(_mqtt_prefs.mqtt_slot_topic[i], old3.mqtt_slot_topic[i], sizeof(_mqtt_prefs.mqtt_slot_topic[i]));
+            }
+            // Slots 3-5 keep defaults ("none") from setMQTTPrefsDefaults()
+
+            // Copy shared auth fields
+            memcpy(_mqtt_prefs.mqtt_owner_public_key, old3.mqtt_owner_public_key, sizeof(_mqtt_prefs.mqtt_owner_public_key));
+            memcpy(_mqtt_prefs.mqtt_email, old3.mqtt_email, sizeof(_mqtt_prefs.mqtt_email));
+
+            // Save migrated prefs in the versioned format
+            saveMQTTPrefs(fs);
+          }
+        } else if (file_size > 0) {
+          // Headerless 6-slot layout as shipped on mqtt-bridge-implementation-flex
+          // (the deployed fleet). Same field order as the compact struct but with the
+          // vestigial `_legacy_*` block mid-struct and no observer tail — so read it
+          // into Legacy6SlotMQTTPrefs and field-copy across, dropping `_legacy_*`.
+          Legacy6SlotMQTTPrefs old6;
+          memset(&old6, 0, sizeof(old6));
+          size_t bytes_to_read = file_size < sizeof(old6) ? file_size : sizeof(old6);
+          size_t bytes_read = file.read((uint8_t *)&old6, bytes_to_read);
+          file.close();
+
+          if (bytes_read > 0) {
+            MESH_DEBUG_PRINTLN("MQTT: Migrating headerless 6-slot prefs to versioned layout");
+
+            memcpy(_mqtt_prefs.mqtt_origin, old6.mqtt_origin, sizeof(_mqtt_prefs.mqtt_origin));
+            memcpy(_mqtt_prefs.mqtt_iata, old6.mqtt_iata, sizeof(_mqtt_prefs.mqtt_iata));
+            _mqtt_prefs.mqtt_status_enabled = old6.mqtt_status_enabled;
+            _mqtt_prefs.mqtt_packets_enabled = old6.mqtt_packets_enabled;
+            _mqtt_prefs.mqtt_raw_enabled = old6.mqtt_raw_enabled;
+            _mqtt_prefs.mqtt_tx_enabled = old6.mqtt_tx_enabled;
+            _mqtt_prefs.mqtt_status_interval = old6.mqtt_status_interval;
+            memcpy(_mqtt_prefs.wifi_ssid, old6.wifi_ssid, sizeof(_mqtt_prefs.wifi_ssid));
+            memcpy(_mqtt_prefs.wifi_password, old6.wifi_password, sizeof(_mqtt_prefs.wifi_password));
+            _mqtt_prefs.wifi_power_save = old6.wifi_power_save;
+            memcpy(_mqtt_prefs.timezone_string, old6.timezone_string, sizeof(_mqtt_prefs.timezone_string));
+            _mqtt_prefs.timezone_offset = old6.timezone_offset;
+            memcpy(_mqtt_prefs.mqtt_slot_preset, old6.mqtt_slot_preset, sizeof(_mqtt_prefs.mqtt_slot_preset));
+            memcpy(_mqtt_prefs.mqtt_slot_host, old6.mqtt_slot_host, sizeof(_mqtt_prefs.mqtt_slot_host));
+            memcpy(_mqtt_prefs.mqtt_slot_port, old6.mqtt_slot_port, sizeof(_mqtt_prefs.mqtt_slot_port));
+            memcpy(_mqtt_prefs.mqtt_slot_username, old6.mqtt_slot_username, sizeof(_mqtt_prefs.mqtt_slot_username));
+            memcpy(_mqtt_prefs.mqtt_slot_password, old6.mqtt_slot_password, sizeof(_mqtt_prefs.mqtt_slot_password));
+            memcpy(_mqtt_prefs.mqtt_owner_public_key, old6.mqtt_owner_public_key, sizeof(_mqtt_prefs.mqtt_owner_public_key));
+            memcpy(_mqtt_prefs.mqtt_email, old6.mqtt_email, sizeof(_mqtt_prefs.mqtt_email));
+            // `_legacy_*` fields are intentionally dropped here.
+            memcpy(_mqtt_prefs.mqtt_slot_token, old6.mqtt_slot_token, sizeof(_mqtt_prefs.mqtt_slot_token));
+            memcpy(_mqtt_prefs.mqtt_slot_topic, old6.mqtt_slot_topic, sizeof(_mqtt_prefs.mqtt_slot_topic));
+            memcpy(_mqtt_prefs.mqtt_slot_audience, old6.mqtt_slot_audience, sizeof(_mqtt_prefs.mqtt_slot_audience));
+            _mqtt_prefs.mqtt_rx_enabled = old6.mqtt_rx_enabled;
+            memcpy(_mqtt_prefs.mqtt_ntp_server, old6.mqtt_ntp_server, sizeof(_mqtt_prefs.mqtt_ntp_server));
+            // Observer tail (snmp/watchdog/alert) keeps defaults; if this device is
+            // also upgrading across the NodePrefs split, loadPrefsInt captured those
+            // values from /com_prefs and they are applied below.
+
+            saveMQTTPrefs(fs);
+          }
+        } else {
+          file.close();
+          setMQTTPrefsDefaults(&_mqtt_prefs);
+        }
+      }
+    }
+  } else {
+    // No /mqtt_prefs file — defaults already set. (MQTT slot/WiFi settings from
+    // pre-/mqtt_prefs-split fork firmware are NOT recovered from /com_prefs — that
+    // offset-based migration was fragile and was removed; those users re-enter
+    // their MQTT config. The observer trailing block IS recovered, below.)
+  }
+
+  // One-time upgrade path: if loadPrefsInt captured the trailing observer block of
+  // an old-format /com_prefs and this /mqtt_prefs predates the appended observer
+  // fields (or doesn't exist), carry the settings over so SNMP, radio-watchdog and
+  // fault-alert config survive the firmware upgrade. loadPrefs() persists both
+  // files in the new layout right after this.
+  if (_legacy_tail.valid && !has_observer_fields) {
+    _mqtt_prefs.snmp_enabled = _legacy_tail.snmp_enabled;
+    memcpy(_mqtt_prefs.snmp_community, _legacy_tail.snmp_community, sizeof(_mqtt_prefs.snmp_community));
+    _mqtt_prefs.radio_watchdog_minutes = _legacy_tail.radio_watchdog_minutes;
+    _mqtt_prefs.alert_enabled = _legacy_tail.alert_enabled;
+    memcpy(_mqtt_prefs.alert_psk_hex, _legacy_tail.alert_psk_hex, sizeof(_mqtt_prefs.alert_psk_hex));
+    _mqtt_prefs.alert_wifi_minutes = _legacy_tail.alert_wifi_minutes;
+    _mqtt_prefs.alert_mqtt_minutes = _legacy_tail.alert_mqtt_minutes;
+    _mqtt_prefs.alert_min_interval_min = _legacy_tail.alert_min_interval_min;
+    memcpy(_mqtt_prefs.alert_hashtag, _legacy_tail.alert_hashtag, sizeof(_mqtt_prefs.alert_hashtag));
+    memcpy(_mqtt_prefs.alert_region, _legacy_tail.alert_region, sizeof(_mqtt_prefs.alert_region));
+    MESH_DEBUG_PRINTLN("MQTT: Migrated observer settings from legacy /com_prefs trailing block");
+  }
+  _legacy_tail.valid = false;
+}
+
+void CommonCLI::saveMQTTPrefs(FILESYSTEM* fs) {
+  if (_mqtt_prefs_hold) {
+    // /mqtt_prefs was written by newer firmware; overwriting it here (v1 header +
+    // this boot's defaults) would destroy that config. Observer settings changed
+    // this boot are not persisted until current-or-older firmware is flashed.
+    MESH_DEBUG_PRINTLN("MQTT: /mqtt_prefs from newer firmware, not overwriting");
+    return;
+  }
+#if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
+  fs->remove("/mqtt_prefs");
+  File file = fs->open("/mqtt_prefs", FILE_O_WRITE);
+#elif defined(RP2040_PLATFORM)
+  File file = fs->open("/mqtt_prefs", "w");
+#else
+  File file = fs->open("/mqtt_prefs", "w", true);
+#endif
+  if (file) {
+    // Versioned format: 8-byte header followed by the raw MQTTPrefs payload.
+    MQTTPrefsHeader hdr;
+    memcpy(hdr.magic, MQTT_PREFS_MAGIC, sizeof(hdr.magic));
+    hdr.version = MQTT_PREFS_VERSION;
+    hdr.payload_len = (uint16_t)sizeof(_mqtt_prefs);
+    file.write((uint8_t *)&hdr, sizeof(hdr));
+    file.write((uint8_t *)&_mqtt_prefs, sizeof(_mqtt_prefs));
+    file.close();
+  }
+}
+
+#endif
 
 #define MIN_LOCAL_ADVERT_INTERVAL   60
 
 void CommonCLI::savePrefs() {
+  uint8_t old_advert_interval = _prefs->advert_interval;
   if (_prefs->advert_interval * 2 < MIN_LOCAL_ADVERT_INTERVAL) {
     _prefs->advert_interval = 0;  // turn it off, now that device has been manually configured
+  }
+  // If advert_interval was changed, update the timer to reflect the change
+  if (old_advert_interval != _prefs->advert_interval) {
+    _callbacks->updateAdvertTimer();
   }
   _callbacks->savePrefs();
   _prefs->clearDirty();
@@ -191,15 +1365,24 @@ void CommonCLI::handleCommand(uint32_t sender_timestamp, char* command, char* re
       return;
     }
 
+    // Observer-only top-level commands (ota check/update, tls.bundletest, alert test)
+    // live in CommonCLI_Observer.cpp.
+    if (handleObserverCommand(sender_timestamp, command, reply)) return;
     if (memcmp(command, "poweroff", 8) == 0 || memcmp(command, "shutdown", 8) == 0) {
       _board->powerOff();  // doesn't return
     } else if (memcmp(command, "reboot", 6) == 0) {
       _board->reboot();  // doesn't return
+    } else if (sender_timestamp == 0 && memcmp(command, "uf2reset", 8) == 0 && (command[8] == 0 || command[8] == ' ')) {
+#if defined(NRF52_PLATFORM)
+      resetToUf2Bootloader();  // doesn't return
+#else
+      strcpy(reply, "ERR: unsupported");
+#endif
     } else if (memcmp(command, "clkreboot", 9) == 0) {
       // Reset clock
       getRTCClock()->setCurrentTime(1715770351);  // 15 May 2024, 8:50pm
       _board->reboot();  // doesn't return
-     } else if (memcmp(command, "advert.zerohop", 14) == 0 && (command[14] == 0 || command[14] == ' ')) {
+    } else if (memcmp(command, "advert.zerohop", 14) == 0 && (command[14] == 0 || command[14] == ' ')) {
       // send zerohop advert
       _callbacks->sendSelfAdvertisement(1500, false);  // longer delay, give CLI response time to be sent first
       strcpy(reply, "OK - zerohop advert sent");
@@ -218,8 +1401,21 @@ void CommonCLI::handleCommand(uint32_t sender_timestamp, char* command, char* re
       } else {
         strcpy(reply, "ERR: clock cannot go backwards");
       }
-    } else if (memcmp(command, "start ota", 9) == 0) {
+    } else if (memcmp(command, "memory", 6) == 0) {
+      sprintf(reply, "Free: %d, Min: %d, Max: %d, Queue: %d, IntFree: %d, IntMax: %d, PSRAM: %d/%d",
+              ESP.getFreeHeap(), ESP.getMinFreeHeap(), ESP.getMaxAllocHeap(),
+              _callbacks->getQueueSize(),
+              (int)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+              (int)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+              (int)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+              (int)heap_caps_get_total_size(MALLOC_CAP_SPIRAM));
+    } else if (memcmp(command, "start ota", 9) == 0 && (command[9] == 0 || command[9] == ' ')) {
+      // Manual OTA: bring up the ElegantOTA server for a hand-uploaded binary.
       if (!_board->startOTAUpdate(_prefs->node_name, reply)) {
+        strcpy(reply, "Error");
+      }
+    } else if (memcmp(command, "stop ota", 8) == 0 && (command[8] == 0 || command[8] == ' ')) {
+      if (!_board->stopOTAUpdate(reply)) {
         strcpy(reply, "Error");
       }
     } else if (memcmp(command, "clock", 5) == 0) {
@@ -260,7 +1456,7 @@ void CommonCLI::handleCommand(uint32_t sender_timestamp, char* command, char* re
       uint8_t sf  = num > 2 ? atoi(parts[2]) : 0;
       uint8_t cr  = num > 3 ? atoi(parts[3]) : 0;
       int temp_timeout_mins  = num > 4 ? atoi(parts[4]) : 0;
-      if (freq >= 150.0f && freq <= 2500.0f && sf >= 5 && sf <= 12 && cr >= 5 && cr <= 8 && bw >= 7.0f && bw <= 500.0f && temp_timeout_mins > 0) {
+      if (freq >= 150.0f && freq <= 2500.0f && sf >= 5 && sf <= 12 && cr >= 5 && cr <= 8 && isValidLoRaBandwidth(bw) && temp_timeout_mins > 0) {
         _callbacks->applyTempRadioParams(freq, bw, sf, cr, temp_timeout_mins);
         sprintf(reply, "OK - temp params for %d mins", temp_timeout_mins);
       } else {
@@ -281,10 +1477,15 @@ void CommonCLI::handleCommand(uint32_t sender_timestamp, char* command, char* re
     } else if (memcmp(command, "clear stats", 11) == 0) {
       _callbacks->clearStats();
       strcpy(reply, "(OK - stats reset)");
+    } else if (memcmp(command, "clear recent.repeater", 21) == 0 && (command[21] == 0 || command[21] == ' ')) {
+      _callbacks->clearRecentRepeaters();
+      strcpy(reply, "OK");
     } else if (memcmp(command, "get ", 4) == 0) {
       handleGetCmd(sender_timestamp, command, reply);
     } else if (memcmp(command, "set ", 4) == 0) {
       handleSetCmd(sender_timestamp, command, reply);
+    } else if (memcmp(command, "del ", 4) == 0) {
+      handleDelCmd(command, reply);
     } else if (sender_timestamp == 0 && strcmp(command, "erase") == 0) {
       bool s = _callbacks->formatFileSystem();
       sprintf(reply, "File system erase: %s", s ? "OK" : "Err");
@@ -401,13 +1602,21 @@ void CommonCLI::handleCommand(uint32_t sender_timestamp, char* command, char* re
 #endif
     } else if (memcmp(command, "powersaving on", 14) == 0) {
 #if defined(NRF52_PLATFORM)
-      _prefs->powersaving_enabled = 1;
-      savePrefs();
-      strcpy(reply, "on - Immediate effect");
+      if (sender_timestamp == 0 || _board->isUsbDataConnected()) {
+        strcpy(reply, "Error: USB serial connected");
+      } else {
+        _prefs->powersaving_enabled = 1;
+        savePrefs();
+        strcpy(reply, "on - Immediate effect");
+      }
 #elif defined(ESP32) && !defined(WITH_BRIDGE)
-      _prefs->powersaving_enabled = 1;
-      savePrefs();
-      strcpy(reply, "on - After 2 minutes");
+      if (sender_timestamp == 0 || _board->isUsbDataConnected()) {
+        strcpy(reply, "Error: USB serial connected");
+      } else {
+        _prefs->powersaving_enabled = 1;
+        savePrefs();
+        strcpy(reply, "on - After 2 minutes");
+      }
 #elif defined(WITH_BRIDGE)
       strcpy(reply, "Bridge not supported");
 #else
@@ -423,6 +1632,36 @@ void CommonCLI::handleCommand(uint32_t sender_timestamp, char* command, char* re
       } else {
         strcpy(reply, "off");
       }
+    } else if (memcmp(command, "sensor", 6) == 0) {
+      // I2C
+#if defined(ENV_PIN_SDA) && defined(ENV_PIN_SCL)
+      sprintf(reply, "I2C Wire1: SDA=%s,SCL=%s\r\n", STR(ENV_PIN_SDA), STR(ENV_PIN_SCL));
+#elif defined(PIN_BOARD_SDA) && defined(PIN_BOARD_SCL)
+      sprintf(reply, "I2C Wire: SDA=%s, SCL=%s\r\n", STR(PIN_BOARD_SDA), STR(PIN_BOARD_SCL));
+#elif defined(PIN_WIRE_SDA) && defined(PIN_WIRE_SCL)
+      sprintf(reply, "I2C Wire: SDA=%s, SCL=%s\r\n", STR(PIN_WIRE_SDA), STR(PIN_WIRE_SCL));
+#else
+      sprintf(reply, "I2C GPIOs not defined\r\n");
+#endif
+
+      // GPS
+#if defined(PIN_GPS_RX) && defined(PIN_GPS_TX)
+      sprintf(reply + strlen(reply), "GPS Serial: RX=%s, TX=%s", STR(PIN_GPS_RX), STR(PIN_GPS_TX));
+#if defined(ENV_INCLUDE_GPS) && ENV_INCLUDE_GPS > 0
+      sprintf(reply + strlen(reply), ". Configured");
+#else
+      sprintf(reply + strlen(reply), ". Not configured");
+#endif
+#else
+      sprintf(reply + strlen(reply), "GPS Serial not defined");
+#endif
+    } else if (memcmp(command, "powerlog", 8) == 0) {
+      sprintf(reply, "Last reset reason: %s", _board->getResetReasonString(_board->getResetReason()));
+#if defined(NRF52_PLATFORM)
+      sprintf(reply + strlen(reply), "\r\nLast shutdown reason: %s",
+              _board->getShutdownReasonString(_board->getShutdownReason()));
+      sprintf(reply + strlen(reply), "\r\nLast boot voltage: %u mV", _board->getBootVoltage());
+#endif
     } else if (memcmp(command, "log start", 9) == 0) {
       _callbacks->setLoggingOn(true);
       strcpy(reply, "   logging on");
@@ -437,6 +1676,8 @@ void CommonCLI::handleCommand(uint32_t sender_timestamp, char* command, char* re
       strcpy(reply, "   EOF");
     } else if (sender_timestamp == 0 && memcmp(command, "stats-packets", 13) == 0 && (command[13] == 0 || command[13] == ' ')) {
       _callbacks->formatPacketStatsReply(reply);
+    } else if (sender_timestamp == 0 && memcmp(command, "stats-radio-diag", 16) == 0 && (command[16] == 0 || command[16] == ' ')) {
+      _callbacks->formatRadioDiagReply(reply);
     } else if (sender_timestamp == 0 && memcmp(command, "stats-radio", 11) == 0 && (command[11] == 0 || command[11] == ' ')) {
       _callbacks->formatRadioStatsReply(reply);
     } else if (sender_timestamp == 0 && memcmp(command, "stats-core", 10) == 0 && (command[10] == 0 || command[10] == ' ')) {
@@ -448,6 +1689,8 @@ void CommonCLI::handleCommand(uint32_t sender_timestamp, char* command, char* re
 
 void CommonCLI::handleSetCmd(uint32_t sender_timestamp, char* command, char* reply) {
   const char* config = &command[4];
+  // Observer/MQTT/WiFi/timezone/alert/SNMP commands live in CommonCLI_Observer.cpp.
+  if (handleObserverSetCmd(sender_timestamp, config, reply)) return;
 
   if (memcmp(config, "allow.read.only ", 16) == 0) {
     _prefs->allow_read_only = memcmp(&config[16], "on", 2) == 0;
@@ -622,6 +1865,15 @@ void CommonCLI::handleSetCmd(uint32_t sender_timestamp, char* command, char* rep
     }
   } else if (memcmp(config, "bridge.source ", 14) == 0) {
     _prefs->bridge_pkt_src = memcmp(&config[14], "rx", 2) == 0;
+#ifdef WITH_MQTT_BRIDGE
+    if (_prefs->bridge_pkt_src == 1) {
+      _mqtt_prefs.mqtt_rx_enabled = 1;
+      _mqtt_prefs.mqtt_tx_enabled = 0;
+    } else {
+      _mqtt_prefs.mqtt_rx_enabled = 0;
+      _mqtt_prefs.mqtt_tx_enabled = 1;
+    }
+#endif
     savePrefs();
     strcpy(reply, "OK");
 #endif
@@ -667,6 +1919,19 @@ void CommonCLI::handleSetCmd(uint32_t sender_timestamp, char* command, char* rep
       _prefs->adc_multiplier = 0.0f;
       strcpy(reply, "Error: unsupported");
     };
+  } else if (memcmp(config, "reboot.interval ", 16) == 0) {
+    int hours = _atoi(&config[16]);
+    if (hours == 0) {
+      _prefs->reboot_interval = 0;
+      savePrefs();
+      strcpy(reply, "reboot.interval disabled");
+    } else if (hours < 1 || 255 < hours) {
+      strcpy(reply, "Error: interval range is 1-255 hours");
+    } else {
+      _prefs->reboot_interval = hours;
+      savePrefs();
+      sprintf(reply, "OK - reboot.interval set to %d", _prefs->reboot_interval);
+    }
   #if defined(USE_LR2021)
   } else if (memcmp(config, "extra.sf ", 9) == 0) {
     strcpy(tmp, &config[9]);
@@ -690,13 +1955,14 @@ void CommonCLI::handleSetCmd(uint32_t sender_timestamp, char* command, char* rep
     }
   #endif
   } else {
-    strcpy(reply, "unknown config: ");
-    StrHelper::strncpy(&reply[16], config, 160-17);
+    sprintf(reply, "unknown config: %s", config);
   }
 }
 
 void CommonCLI::handleGetCmd(uint32_t sender_timestamp, char* command, char* reply) {
   const char* config = &command[4];
+  // Observer/MQTT/WiFi/timezone/alert/SNMP commands live in CommonCLI_Observer.cpp.
+  if (handleObserverGetCmd(sender_timestamp, config, reply)) return;
   if (memcmp(config, "allow.read.only", 15) == 0) {
     sprintf(reply, "> %s", _prefs->allow_read_only ? "on" : "off");
   } else if (memcmp(config, "flood.advert.interval", 21) == 0) {
@@ -741,11 +2007,10 @@ void CommonCLI::handleGetCmd(uint32_t sender_timestamp, char* command, char* rep
   } else if (memcmp(config, "flood.max", 9) == 0) {
     sprintf(reply, "> %d", (uint32_t)_prefs->flood_max);
   } else if (memcmp(config, "owner.info", 10) == 0) {
-    auto start = reply;
     *reply++ = '>';
     *reply++ = ' ';
     const char* sp = _prefs->owner_info;
-    while (*sp && reply - start < 159) {
+    while (*sp) {
       *reply++ = (*sp == '\n') ? '|' : *sp;    // translate newline back to orig '|'
       sp++;
     }
@@ -834,16 +2099,56 @@ void CommonCLI::handleGetCmd(uint32_t sender_timestamp, char* command, char* rep
 #else
     strcpy(reply, "ERROR: Power management not supported");
 #endif
+  } else if (memcmp(config, "reboot.interval", 15) == 0) {
+    if (_prefs->reboot_interval == 0) {
+      strcpy(reply, "disabled");
+    } else {
+      sprintf(reply, "> %d", (uint8_t)_prefs->reboot_interval);
+    }
   } else if (memcmp(config, "extra.sf", 8) == 0) {
     char* tmp = reply;
     for (int i = 0; i < 3 && _prefs->extra_sf[i] != 0; i++) {
       tmp += sprintf(tmp, "%s%d", (i == 0) ? "" : ",", _prefs->extra_sf[i]);
-    } 
+    }
     if (tmp == reply) {
       sprintf(reply, "No extra SF configured");
     }
   } else {
     sprintf(reply, "??: %s", config);
+  }
+}
+
+void CommonCLI::handleDelCmd(char* command, char* reply) {
+  const char* config = &command[4];
+  if (memcmp(config, "tempradioat", 11) == 0 && (config[11] == 0 || config[11] == ' ')) {
+    _callbacks->deleteScheduledRadioParams(true, skipSpacesConst(&config[11]), reply);
+  } else if (memcmp(config, "radioat", 7) == 0 && (config[7] == 0 || config[7] == ' ')) {
+    _callbacks->deleteScheduledRadioParams(false, skipSpacesConst(&config[7]), reply);
+  } else if (memcmp(config, "flood.channel.block", 19) == 0
+      && (config[19] == ' ' || config[19] == '.')) {
+    const char* cursor = &config[19];
+    int index = 0;
+    if (!parseFloodChannelBlockDotIndex(cursor, index)) {
+      sprintf(reply, "Error, index 1-%d", FLOOD_CHANNEL_BLOCK_SLOTS);
+      return;
+    }
+    cursor = skipSpacesConst(cursor);
+    char selector[8];
+    if (index > 0 && *cursor != 0) {
+      strcpy(reply, "Error, use index or selector");
+      return;
+    }
+    if (index > 0) {
+      snprintf(selector, sizeof(selector), "%d", index);
+      _callbacks->deleteFloodChannelBlock(selector, reply);
+    } else if (*cursor != 0) {
+      _callbacks->deleteFloodChannelBlock(cursor, reply);
+    } else {
+      strcpy(reply, "Error, use: del flood.channel.block <index|name|prefix>");
+    }
+  } else {
+    strcpy(reply, "unknown del: ");
+    StrHelper::strncpy(&reply[13], config, 160 - 14);
   }
 }
 

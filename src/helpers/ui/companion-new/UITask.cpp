@@ -1,6 +1,9 @@
 #include "UITask.h"
 #include <helpers/TxtDataHelpers.h>
 #include "target.h"
+#ifdef WITH_MQTT_BRIDGE
+  #include "../../../../examples/companion_radio/ObserverBridge.h"
+#endif
 #include <time.h>
 #include <RTClib.h>
 #ifdef ENABLE_WIFI_INTERFACE
@@ -374,8 +377,13 @@ public:
         #ifdef ENABLE_WIFI_INTERFACE
         display.setTextSize(1);
         display.drawTextCentered(display.width() / 2, 29, time_str);
+        #ifdef WITH_MQTT_BRIDGE
+        // Observer build: one line with the IP and the broker count.
+        ObserverBridge::getStatusLine(tmp, sizeof(tmp));
+        #else
         IPAddress ip = WiFi.localIP();
         snprintf(tmp, sizeof(tmp), "IP: %d.%d.%d.%d", ip[0], ip[1], ip[2], ip[3]);
+        #endif
         display.drawTextCentered(display.width() / 2, 40, tmp);
         #else
         display.setTextSize(2);
@@ -412,8 +420,12 @@ public:
           display.drawTextCentered(display.width() / 2, 80, date_str);
         }
         #ifdef ENABLE_WIFI_INTERFACE
+          #ifdef WITH_MQTT_BRIDGE
+          ObserverBridge::getStatusLine(tmp, sizeof(tmp));
+          #else
           IPAddress ip = WiFi.localIP();
           snprintf(tmp, sizeof(tmp), "IP: %d.%d.%d.%d", ip[0], ip[1], ip[2], ip[3]);
+          #endif
           display.setTextSize(1);
           display.drawTextCentered(display.width() / 2, 32, tmp);
         #endif

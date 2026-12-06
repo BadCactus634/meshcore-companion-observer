@@ -1,6 +1,7 @@
 #include <Arduino.h>   // needed for PlatformIO
 #include <Mesh.h>
 #include "MyMesh.h"
+#include "ObserverBridge.h"
 
 #if defined(ENABLE_WIFI_INTERFACE) && defined(ENABLE_ESP_MDNS)
 #define HAS_ESP_MDNS
@@ -229,7 +230,16 @@ void setup() {
   }
   // only start wifi if enabled and ssid is not empty
   wifi_enabled = the_mesh.getNodePrefs()->wifi_enabled;
+#ifdef WITH_MQTT_BRIDGE
+  // Observer build: ObserverBridge owns WiFi association; here we only open the
+  // companion TCP listener (port 5000).
+  wifi_enabled = true;
+  wifi_interface.begin(TCP_PORT);
+  interface_manager.addInterface(InterfaceType::WiFi, &wifi_interface);
+  if (false) {
+#else
   if (wifi_enabled && wifi_ssid[0]) {
+#endif
 #if defined(ESP32)
     board.setInhibitSleep(true);   // prevent sleep when WiFi is active
     WiFi.setAutoReconnect(true);
@@ -329,6 +339,19 @@ void setup() {
 #endif
 #endif
 
+#if defined(ESP32) && defined(WITH_MQTT_BRIDGE)
+  {
+    // WiFi association and broker connection are driven by the bridge from its
+    // own task, using credentials stored in /mqtt_prefs. A device with nothing
+    // configured yet still boots and works as a plain companion.
+    NodePrefs* np = the_mesh.getNodePrefs();
+    ObserverRadioInfo ri = { np->freq, np->bw, np->sf, np->cr };
+    ObserverBridge::begin(&board, &the_mesh, &radio_driver, the_mesh.getPacketManager(),
+                          &rtc_clock, &the_mesh.getSelfId(), &sensors, np->node_name, ri,
+                          FIRMWARE_VERSION, FIRMWARE_BUILD_DATE);
+  }
+#endif
+
   board.onBootComplete();
 }
 
@@ -369,7 +392,11 @@ void loop() {
 #endif
   }
 
-#ifdef ENABLE_WIFI_INTERFACE
+#if defined(ESP32) && defined(WITH_MQTT_BRIDGE)
+  ObserverBridge::loop();
+#endif
+
+#if defined(ENABLE_WIFI_INTERFACE) && !defined(WITH_MQTT_BRIDGE)
   if (wifi_enabled) {
     // RP2040 has no WiFi event callbacks, so poll the link state instead
   #if defined(RP2040_PLATFORM)
