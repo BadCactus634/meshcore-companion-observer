@@ -24,8 +24,9 @@ static mesh::LocalIdentity*  s_self_id    = nullptr;
 // Repeater-shaped prefs. MQTTBridge reads exactly five fields off this
 // (freq, bw, sf, cr, disable_fwd) to fill the status message; CommonCLI needs
 // the whole struct to exist. It is kept in sync with the companion's own prefs
-// through setRadioInfo(), and is never persisted from here — CommonCLI writes
-// /com_prefs and /mqtt_prefs, the companion writes /new_prefs, no overlap.
+// through setRadioInfo(), and is never persisted from here. The only file this
+// side touches is /mqtt_prefs (loadObserverPrefs/saveObserverPrefs); /prefs.json
+// belongs to the companion's own NodePrefs and must not be read or written by CommonCLI.
 static NodePrefs          s_prefs;
 static TransportKeyStore  s_key_store;
 static RegionMap          s_region_map(s_key_store);
@@ -49,7 +50,15 @@ static const char* s_build_date   = "";
  */
 class CompanionCLICallbacks : public CommonCLICallbacks {
 public:
-  void savePrefs() override { if (s_cli) s_cli->savePrefs(&SPIFFS); }  // persists /mqtt_prefs (observer settings); companion prefs stay with MyMesh
+  // Persists /mqtt_prefs (WiFi, MQTT, timezone, alerts) only; companion prefs stay with MyMesh.
+  // One retry: a failed write must not silently leave the config in RAM only.
+  void savePrefs() override {
+    if (!s_cli) return;
+    if (!s_cli->saveObserverPrefs(&SPIFFS)) {
+      delay(50);
+      if (!s_cli->saveObserverPrefs(&SPIFFS)) MESH_DEBUG_PRINTLN("OBSERVER: saving /mqtt_prefs FAILED");
+    }
+  }
 
   const char* getFirmwareVer() override { return s_firmware_ver; }
   const char* getBuildDate() override { return s_build_date; }
@@ -141,7 +150,7 @@ void ObserverBridge::begin(mesh::MainBoard* board, mesh::Dispatcher* dispatcher,
   setNodeName(node_name);
 
   s_cli = new CommonCLI(*board, *rtc, *sensors, s_region_map, s_acl, &s_prefs, &s_callbacks);
-  s_cli->loadPrefs(&SPIFFS);   // reads /com_prefs + /mqtt_prefs
+  s_cli->loadObserverPrefs(&SPIFFS);   // reads /mqtt_prefs only (never /prefs.json, which is the companion's)
 
   s_bridge = new MQTTBridge(&s_prefs, s_cli->getObserverPrefs(), mgr, rtc, self_id);
   CompanionCLICallbacks::applyMetadata();

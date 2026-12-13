@@ -790,7 +790,7 @@ class CommonCLI {
   void loadPrefsInt(FILESYSTEM* _fs, const char* filename);
 #ifdef WITH_MQTT_BRIDGE
   void loadMQTTPrefs(FILESYSTEM* fs);
-  void saveMQTTPrefs(FILESYSTEM* fs);
+  bool saveMQTTPrefs(FILESYSTEM* fs);   // atomic (tmp + verify + rename) on ESP32; false if the write failed
 #endif
 
   void handleRegionCmd(char* command, char* reply);
@@ -822,5 +822,11 @@ public:
   // Exposed so the app can hand it to MQTTBridge/AlertReporter, which read these
   // fields directly (they no longer live in NodePrefs).
   MQTTPrefs* getObserverPrefs() const { return const_cast<MQTTPrefs*>(&_mqtt_prefs); }
+  // Observer-only persistence for the companion build: touches /mqtt_prefs and nothing
+  // else. The companion owns /prefs.json (its own NodePrefs); the generic loadPrefs()/
+  // savePrefs(fs) above would read and overwrite that file with the repeater-shaped
+  // NodePrefs, corrupting the companion's radio/name settings.
+  void loadObserverPrefs(FILESYSTEM* fs) { loadMQTTPrefs(fs); }
+  bool saveObserverPrefs(FILESYSTEM* fs) { return saveMQTTPrefs(fs); }
 #endif
 };

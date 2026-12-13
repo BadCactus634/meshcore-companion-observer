@@ -183,7 +183,17 @@ void setup() {
   store.begin();
   the_mesh.begin();
 #elif defined(ESP32)
-  SPIFFS.begin(true);
+  // Never format on a first mount failure: after a power cut SPIFFS can fail to mount
+  // for a moment, and begin(true) would erase WiFi/MQTT/radio/identity. Retry, and
+  // format only if the filesystem is really unusable (e.g. a fresh erased flash).
+  {
+    bool fs_ok = false;
+    for (int attempt = 0; attempt < 3 && !fs_ok; attempt++) {
+      fs_ok = SPIFFS.begin(false);
+      if (!fs_ok) delay(300);
+    }
+    if (!fs_ok) SPIFFS.begin(true);
+  }
   store.begin();
   the_mesh.begin();
 #else

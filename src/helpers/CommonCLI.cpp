@@ -1068,6 +1068,13 @@ void CommonCLI::loadMQTTPrefs(FILESYSTEM* fs) {
   // old-format /com_prefs trailing block below.
   bool has_observer_fields = false;
 
+#if defined(ESP_PLATFORM)
+  // Power died between remove() and rename() in saveMQTTPrefs(): the complete temp
+  // file is the newest config, promote it.
+  if (!fs->exists("/mqtt_prefs") && fs->exists("/mqtt_prefs.tmp")) {
+    fs->rename("/mqtt_prefs.tmp", "/mqtt_prefs");
+  }
+#endif
   bool file_existed = fs->exists("/mqtt_prefs");
   if (file_existed) {
     // First, peek the header to see if this is a versioned file.
@@ -1296,14 +1303,46 @@ void CommonCLI::loadMQTTPrefs(FILESYSTEM* fs) {
   _legacy_tail.valid = false;
 }
 
-void CommonCLI::saveMQTTPrefs(FILESYSTEM* fs) {
+bool CommonCLI::saveMQTTPrefs(FILESYSTEM* fs) {
   if (_mqtt_prefs_hold) {
     // /mqtt_prefs was written by newer firmware; overwriting it here (v1 header +
     // this boot's defaults) would destroy that config. Observer settings changed
     // this boot are not persisted until current-or-older firmware is flashed.
     MESH_DEBUG_PRINTLN("MQTT: /mqtt_prefs from newer firmware, not overwriting");
-    return;
+    return false;
   }
+  // Versioned format: 8-byte header followed by the raw MQTTPrefs payload.
+  MQTTPrefsHeader hdr;
+  memcpy(hdr.magic, MQTT_PREFS_MAGIC, sizeof(hdr.magic));
+  hdr.version = MQTT_PREFS_VERSION;
+  hdr.payload_len = (uint16_t)sizeof(_mqtt_prefs);
+  const size_t total = sizeof(hdr) + sizeof(_mqtt_prefs);
+#if defined(ESP_PLATFORM)
+  // Power can drop at any moment (the observer lives in an attic on a plug): write a
+  // temp file, check that every byte landed, and only then swap it in. The live file
+  // is never truncated before the new one is known good; if power dies between the
+  // remove and the rename, loadMQTTPrefs() promotes the temp file.
+  fs->remove("/mqtt_prefs.tmp");
+  File tmp_file = fs->open("/mqtt_prefs.tmp", "w", true);
+  if (!tmp_file) return false;
+  size_t written = tmp_file.write((uint8_t *)&hdr, sizeof(hdr));
+  written += tmp_file.write((uint8_t *)&_mqtt_prefs, sizeof(_mqtt_prefs));
+  tmp_file.flush();
+  tmp_file.close();
+  if (written != total) {
+    fs->remove("/mqtt_prefs.tmp");
+    return false;
+  }
+  File check = fs->open("/mqtt_prefs.tmp");   // read back: size must match
+  bool ok = check && check.size() == total;
+  if (check) check.close();
+  if (!ok) {
+    fs->remove("/mqtt_prefs.tmp");
+    return false;
+  }
+  fs->remove("/mqtt_prefs");
+  return fs->rename("/mqtt_prefs.tmp", "/mqtt_prefs");
+#else
 #if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
   fs->remove("/mqtt_prefs");
   File file = fs->open("/mqtt_prefs", FILE_O_WRITE);
@@ -1312,16 +1351,12 @@ void CommonCLI::saveMQTTPrefs(FILESYSTEM* fs) {
 #else
   File file = fs->open("/mqtt_prefs", "w", true);
 #endif
-  if (file) {
-    // Versioned format: 8-byte header followed by the raw MQTTPrefs payload.
-    MQTTPrefsHeader hdr;
-    memcpy(hdr.magic, MQTT_PREFS_MAGIC, sizeof(hdr.magic));
-    hdr.version = MQTT_PREFS_VERSION;
-    hdr.payload_len = (uint16_t)sizeof(_mqtt_prefs);
-    file.write((uint8_t *)&hdr, sizeof(hdr));
-    file.write((uint8_t *)&_mqtt_prefs, sizeof(_mqtt_prefs));
-    file.close();
-  }
+  if (!file) return false;
+  size_t written = file.write((uint8_t *)&hdr, sizeof(hdr));
+  written += file.write((uint8_t *)&_mqtt_prefs, sizeof(_mqtt_prefs));
+  file.close();
+  return written == total;
+#endif
 }
 
 #endif
